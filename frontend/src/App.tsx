@@ -1,31 +1,38 @@
 import { GraduationCap } from 'lucide-react';
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { Toaster, toast } from 'sonner';
 import { CommandPalette } from '@/components/CommandPalette';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Onboarding } from '@/components/Onboarding';
 import { Sidebar } from '@/components/Sidebar';
 import { TitleBar } from '@/components/TitleBar';
+import { WindowResizeEdges } from '@/components/WindowResizeEdges';
 import { TooltipProvider } from '@/components/ui/Controls';
 import { Spinner } from '@/components/ui/Misc';
 import { Dashboard } from '@/pages/Dashboard';
-import { CanvasPage } from '@/pages/CanvasPage';
-import { MailPage } from '@/pages/MailPage';
-import { TimetablePage } from '@/pages/TimetablePage';
-import { ServicesPage } from '@/pages/ServicesPage';
-import { TodoPage } from '@/pages/TodoPage';
-import { ClassroomPage } from '@/pages/ClassroomPage';
-import { ShuiyuanPage } from '@/pages/ShuiyuanPage';
-import { CourseCommunityPage } from '@/pages/CourseCommunityPage';
-import { SharePage } from '@/pages/SharePage';
-import { CloudPanPage } from '@/pages/CloudPanPage';
-import { WorkspacePage } from '@/pages/WorkspacePage';
-import { NotificationsPage } from '@/pages/NotificationsPage';
-import { Settings } from '@/pages/Settings';
 import { useApp } from '@/stores/app';
 import { useSettings } from '@/stores/settings';
 import { useNotifications } from '@/stores/notifications';
 import { call } from '@/lib/bridge';
+
+// 首屏只加载概览；其余页面按需分包，避免启动时解析全部依赖。
+const CanvasPage = lazy(() => import('@/pages/CanvasPage').then((m) => ({ default: m.CanvasPage })));
+const MailPage = lazy(() => import('@/pages/MailPage').then((m) => ({ default: m.MailPage })));
+const TimetablePage = lazy(() => import('@/pages/TimetablePage').then((m) => ({ default: m.TimetablePage })));
+const ServicesPage = lazy(() => import('@/pages/ServicesPage').then((m) => ({ default: m.ServicesPage })));
+const TodoPage = lazy(() => import('@/pages/TodoPage').then((m) => ({ default: m.TodoPage })));
+const ClassroomPage = lazy(() => import('@/pages/ClassroomPage').then((m) => ({ default: m.ClassroomPage })));
+const ShuiyuanPage = lazy(() => import('@/pages/ShuiyuanPage').then((m) => ({ default: m.ShuiyuanPage })));
+const CourseCommunityPage = lazy(() =>
+  import('@/pages/CourseCommunityPage').then((m) => ({ default: m.CourseCommunityPage })),
+);
+const SharePage = lazy(() => import('@/pages/SharePage').then((m) => ({ default: m.SharePage })));
+const CloudPanPage = lazy(() => import('@/pages/CloudPanPage').then((m) => ({ default: m.CloudPanPage })));
+const WorkspacePage = lazy(() => import('@/pages/WorkspacePage').then((m) => ({ default: m.WorkspacePage })));
+const NotificationsPage = lazy(() =>
+  import('@/pages/NotificationsPage').then((m) => ({ default: m.NotificationsPage })),
+);
+const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
 
 function Splash() {
   return (
@@ -183,12 +190,21 @@ export default function App() {
                 </div>
               ) : null}
               <div key={view} className="h-full">
-                {pageFor(view)}
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center gap-2 text-xs text-ink-3">
+                      <Spinner /> 正在加载页面…
+                    </div>
+                  }
+                >
+                  {pageFor(view)}
+                </Suspense>
               </div>
             </main>
           </div>
           <CommandPalette />
           <Onboarding />
+          {isMac ? null : <WindowResizeEdges />}
           <Toaster
             position="bottom-right"
             theme="system"

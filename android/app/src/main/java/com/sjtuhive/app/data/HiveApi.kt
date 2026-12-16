@@ -106,16 +106,19 @@ object HiveSession {
     /**
      * 进程重启后 WebView 可能已经丢掉会话 Cookie；把落盘的 Cookie 写回去，
      * 隐藏 WebView 的静默 SSO 才能继续工作。
+     * 这里以落盘值为准覆盖 WebView 里的同名 Cookie：若只在“缺失时”写入，
+     * WebView 里残留的过期 JAAuthCookie 会挡住新票据，导致静默 SSO 偶发失败。
      */
     fun restoreToWebView(context: Context) {
         val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
         var written = 0
         store(context).forEach { (host, cookies) ->
             val url = "https://$host/"
-            val existing = runCatching { manager.getCookie(url) }.getOrNull().orEmpty()
+            val existingHeader = runCatching { manager.getCookie(url) }.getOrNull().orEmpty()
+            val existing = parseCookieHeader(existingHeader)
             cookies.forEach { (name, value) ->
                 if (name.isBlank() || value.isBlank()) return@forEach
-                if (existing.contains("$name=")) return@forEach
+                if (existing[name] == value) return@forEach
                 runCatching { manager.setCookie(url, "$name=$value; Path=/; Secure") }
                 written++
             }

@@ -12,7 +12,9 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -125,11 +127,14 @@ func (c *Canvas) Connected() bool {
 }
 
 type canvasClient struct {
-	base       string
-	origin     string
-	token      string
-	http       *http.Client
+	base   string
+	origin string
+	token  string
+	http   *http.Client
+
+	// onAuthFail 只会触发一次：同步现在并发发请求，多个 401 不应该反复重建会话。
 	onAuthFail func()
+	authOnce   sync.Once
 }
 
 func (c *Canvas) client() (*canvasClient, error) {
@@ -167,37 +172,92 @@ func (c *Canvas) clearCampusClient() {
 }
 
 func (c *Canvas) newCampusClient() (*canvasClient, error) {
+	started := time.Now()
 	jaccount, _ := url.Parse("https://jaccount.sjtu.edu.cn/")
+	ocOrigin, _ := url.Parse(canvasOrigin() + "/")
 	jar, _ := cookiejar.New(nil)
 	jar.SetCookies(jaccount, c.campus.Cookies(jaccount))
-	httpClient := &http.Client{Jar: jar, Timeout: 60 * time.Second}
-	request, err := http.NewRequest(http.MethodGet, canvasOrigin()+"/login/openid_connect", nil)
-	if err != nil {
-		return nil, err
+	// 上次 SSO 拿到的 oc 会话可直接续用，省掉 10 秒的回调久等。
+	jar.SetCookies(ocOrigin, c.campus.Cookies(ocOrigin))
+	httpClient := &http.Client{Jar: jar, Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	verifyCanvas := func() (int, time.Duration) {
+		start := time.Now()
+		verify, err := http.NewRequestWithContext(ctx, http.MethodGet, canvasAPIBase()+"/courses?per_page=1", nil)
+		if err != nil {
+			return 0, 0
+		}
+		verify.Header.Set("Accept", "application/json")
+		canvasXHRHeaders(verify)
+		verified, err := httpClient.Do(verify)
+		if err != nil {
+			return 0, time.Since(start)
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(verified.Body, 1<<20))
+		_ = verified.Body.Close()
+		return verified.StatusCode, time.Since(start)
 	}
-	request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
-	response, err := httpClient.Do(request)
-	if err != nil {
-		return nil, err
+
+	// 先拿上次的 oc 会话直接试；有效就不用走 SSO。
+	if len(c.campus.Cookies(ocOrigin)) > 0 {
+		if status, elapsed := verifyCanvas(); status == http.StatusOK {
+			slog.Info("canvas session reused", "verify", elapsed, "total", time.Since(started))
+			return &canvasClient{base: canvasAPIBase(), origin: canvasOrigin(), http: httpClient, onAuthFail: c.clearCampusClient}, nil
+		}
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
-	_ = response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, ErrCanvasAuth
+
+	// 手动走 SSO：回调一跳本身就要等服务端处理，跳到「/」之后渲染首页还会再等一轮，
+	// 所以拿到回调响应里的会话 Cookie 就停，后面的校验直接走接口。
+	current := canvasOrigin() + "/login/openid_connect"
+	openidElapsed := time.Duration(0)
+	for hop := 0; hop < 8; hop++ {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return nil, err
+		}
+		request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
+		hopStart := time.Now()
+		response, err := httpClient.Do(request)
+		if err != nil {
+			return nil, err
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		_ = response.Body.Close()
+		if hop == 0 {
+			openidElapsed = time.Since(hopStart)
+		}
+		if response.StatusCode != http.StatusOK && (response.StatusCode < 300 || response.StatusCode >= 400) {
+			slog.Warn("canvas sso failed", "host", request.URL.Host, "status", response.StatusCode)
+			return nil, ErrCanvasAuth
+		}
+		// 把每一跳种下的 oc Cookie 都收进会话，下次可直接复用。
+		if cookies := jar.Cookies(ocOrigin); len(cookies) > 0 {
+			c.campus.SetCookies(ocOrigin, cookies)
+		}
+		location := response.Header.Get("Location")
+		if location == "" || response.StatusCode < 300 || response.StatusCode >= 400 {
+			break
+		}
+		next, parseErr := url.Parse(location)
+		if parseErr != nil {
+			break
+		}
+		if !next.IsAbs() {
+			next = request.URL.ResolveReference(next)
+		}
+		if next.Host == ocOrigin.Host && next.Path == "/" {
+			break
+		}
+		current = next.String()
 	}
-	verify, err := http.NewRequest(http.MethodGet, canvasAPIBase()+"/courses?per_page=1", nil)
-	if err != nil {
-		return nil, err
-	}
-	verify.Header.Set("Accept", "application/json")
-	verify.Header.Set("User-Agent", "SJTU-Desktop/0.1")
-	verified, err := httpClient.Do(verify)
-	if err != nil {
-		return nil, err
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(verified.Body, 1<<20))
-	_ = verified.Body.Close()
-	if verified.StatusCode != http.StatusOK {
+	status, elapsed := verifyCanvas()
+	slog.Info("canvas sso rebuilt", "openid", openidElapsed, "verify", elapsed,
+		"total", time.Since(started), "status", status)
+	if status != http.StatusOK {
 		return nil, ErrCanvasAuth
 	}
 	return &canvasClient{
@@ -220,8 +280,19 @@ func (client *canvasClient) applyAuth(request *http.Request) {
 	}
 }
 
+// canvasXHRHeaders 给 oc.sjtu.edu.cn 的接口请求打上 XHR 标记。
+// 教学 Canvas 的认证中间件会对「已登录但非 XHR」的请求固定等待约 10 秒，
+// 安卓端每个请求都带 X-Requested-With 所以是秒开；桌面端此前没带，
+// 于是每个接口、每次下载都要多等 10 秒。
+func canvasXHRHeaders(request *http.Request) {
+	request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
+	request.Header.Set("X-Requested-With", "XMLHttpRequest")
+}
+
 func (client *canvasClient) authProxyHeaders(rawURL string) http.Header {
 	headers := http.Header{}
+	headers.Set("User-Agent", "SJTU-Desktop/0.1")
+	headers.Set("X-Requested-With", "XMLHttpRequest")
 	if client.token != "" {
 		headers.Set("Authorization", "Bearer "+client.token)
 		return headers
@@ -250,7 +321,7 @@ func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
 			return nil, nil, err
 		}
 		request.Header.Set("Accept", "application/json")
-		request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
+		canvasXHRHeaders(request)
 		client.applyAuth(request)
 		response, err := client.http.Do(request)
 		if err != nil {
@@ -265,7 +336,7 @@ func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
 			_ = response.Body.Close()
 			slog.Warn("canvas unauthorized", "url", rawURL)
 			if client.onAuthFail != nil {
-				client.onAuthFail()
+				client.authOnce.Do(client.onAuthFail)
 			}
 			return nil, nil, ErrCanvasAuth
 		case response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound:
@@ -554,6 +625,7 @@ type rawCanvasModuleItem struct {
 	PageURL     string `json:"page_url"`
 	ExternalURL string `json:"external_url"`
 	HTMLURL     string `json:"html_url"`
+	URL         string `json:"url"`
 	Position    int    `json:"position"`
 }
 
@@ -572,6 +644,21 @@ type rawCanvasSubmission struct {
 	Attempt       *int     `json:"attempt"`
 	Late          bool     `json:"late"`
 	Missing       bool     `json:"missing"`
+}
+
+type rawCanvasQuiz struct {
+	ID              int64    `json:"id"`
+	Title           string   `json:"title"`
+	Description     string   `json:"description"`
+	QuizType        string   `json:"quiz_type"`
+	QuestionCount   int      `json:"question_count"`
+	PointsPossible  *float64 `json:"points_possible"`
+	DueAt           *string  `json:"due_at"`
+	LockAt          *string  `json:"lock_at"`
+	TimeLimit       *int     `json:"time_limit"`
+	AllowedAttempts *int     `json:"allowed_attempts"`
+	Published       bool     `json:"published"`
+	HTMLURL         string   `json:"html_url"`
 }
 
 type rawCanvasAssignment struct {
@@ -632,28 +719,57 @@ func (c *Canvas) syncCourseDetails(ctx context.Context, courseID int64) error {
 	}
 	var courseName string
 	_ = c.db.QueryRow(`SELECT name FROM canvas_courses WHERE id = ?`, courseID).Scan(&courseName)
+	var foldersData, filesData, modulesData, assignmentsData, pagesData, discussionsData, announcementsData, quizzesData []json.RawMessage
+	var foldersErr, filesErr, modulesErr, assignmentsErr, pagesErr, discussionsErr, announcementsErr, quizzesErr error
+	// 请求并发发出：每个请求都要过 Canvas 同一段中间件，串行会把等待叠加成多倍。
+	var wg sync.WaitGroup
+	fetch := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+	fetch(func() { foldersData, foldersErr = client.getAll(fmt.Sprintf("/courses/%d/folders", courseID), nil) })
+	fetch(func() { filesData, filesErr = client.getAll(fmt.Sprintf("/courses/%d/files", courseID), nil) })
+	fetch(func() {
+		modulesData, modulesErr = client.getAll(fmt.Sprintf("/courses/%d/modules", courseID), url.Values{
+			"include[]": []string{"items"},
+		})
+	})
+	fetch(func() {
+		assignmentsData, assignmentsErr = client.getAll(fmt.Sprintf("/courses/%d/assignments", courseID), url.Values{
+			"include[]": []string{"submission"},
+		})
+	})
+	fetch(func() { pagesData, pagesErr = client.getAll(fmt.Sprintf("/courses/%d/pages", courseID), nil) })
+	fetch(func() {
+		discussionsData, discussionsErr = client.getAll(fmt.Sprintf("/courses/%d/discussion_topics", courseID), nil)
+	})
+	// 学生视角下 discussion_topics 默认只返回讨论、不含公告；公告要单独带
+	// only_announcements=true 才会返回（响应里的 is_announcement 还是空）。
+	fetch(func() {
+		announcementsData, announcementsErr = client.getAll(fmt.Sprintf("/courses/%d/discussion_topics", courseID), url.Values{
+			"only_announcements": []string{"true"},
+		})
+	})
+	fetch(func() { quizzesData, quizzesErr = client.getAll(fmt.Sprintf("/courses/%d/quizzes", courseID), nil) })
+	wg.Wait()
+
 	authFailures := 0
 	trackAuth := func(err error) {
 		if err != nil && errors.Is(err, ErrCanvasAuth) {
 			authFailures++
 		}
 	}
-	foldersData, foldersErr := client.getAll(fmt.Sprintf("/courses/%d/folders", courseID), nil)
 	trackAuth(foldersErr)
-	filesData, filesErr := client.getAll(fmt.Sprintf("/courses/%d/files", courseID), nil)
 	trackAuth(filesErr)
-	modulesData, modulesErr := client.getAll(fmt.Sprintf("/courses/%d/modules", courseID), url.Values{
-		"include[]": []string{"items"},
-	})
 	trackAuth(modulesErr)
-	assignmentsData, assignmentsErr := client.getAll(fmt.Sprintf("/courses/%d/assignments", courseID), url.Values{
-		"include[]": []string{"submission"},
-	})
 	trackAuth(assignmentsErr)
-	pagesData, pagesErr := client.getAll(fmt.Sprintf("/courses/%d/pages", courseID), nil)
 	trackAuth(pagesErr)
-	discussionsData, discussionsErr := client.getAll(fmt.Sprintf("/courses/%d/discussion_topics", courseID), nil)
 	trackAuth(discussionsErr)
+	trackAuth(announcementsErr)
+	trackAuth(quizzesErr)
 	if authFailures > 0 {
 		if verifyErr := client.verifyToken(); errors.Is(verifyErr, ErrCanvasAuth) {
 			return ErrCanvasAuth
@@ -767,6 +883,13 @@ func (c *Canvas) syncCourseDetails(ctx context.Context, courseID int64) error {
 			if moduleItem.PageURL != "" {
 				data["pageUrl"] = moduleItem.PageURL
 			}
+			// 模块项的 url 是 API 端点（如 .../quizzes/80187），补一份浏览器可打开的地址。
+			if moduleItem.URL != "" {
+				data["apiUrl"] = moduleItem.URL
+			}
+			if htmlUrl, _ := data["htmlUrl"].(string); htmlUrl == "" && moduleItem.URL != "" {
+				data["htmlUrl"] = moduleItem.URL
+			}
 			items = append(items, CanvasItem{
 				ID: itemID, ParentID: stringPointer(moduleID), CourseID: courseID,
 				Name: moduleItem.Title, Kind: kind, SourceID: stringPointer(sourceID),
@@ -778,6 +901,11 @@ func (c *Canvas) syncCourseDetails(ctx context.Context, courseID int64) error {
 	for _, raw := range assignmentsData {
 		var assignment rawCanvasAssignment
 		if json.Unmarshal(raw, &assignment) != nil || assignment.ID == 0 {
+			continue
+		}
+		// Canvas 的测验在作业接口里也会出现（submission_types 含 online_quiz），
+		// 若照收会与 /quizzes 列表重复。测验只在 quiz 里显示，这里跳过这类作业。
+		if isQuizAssignment(assignment.SubmissionTypes) {
 			continue
 		}
 		submissionState := "unsubmitted"
@@ -809,6 +937,26 @@ func (c *Canvas) syncCourseDetails(ctx context.Context, courseID int64) error {
 		})
 		position++
 	}
+	for _, raw := range quizzesData {
+		var quiz rawCanvasQuiz
+		if json.Unmarshal(raw, &quiz) != nil || quiz.ID == 0 {
+			continue
+		}
+		items = append(items, CanvasItem{
+			ID: canvasSourceID(courseID, "quiz", quiz.ID), ParentID: nil, CourseID: courseID,
+			Name: quiz.Title, Kind: "quiz", SourceID: stringPointer(strconv.FormatInt(quiz.ID, 10)),
+			DueAt: quiz.DueAt, Position: position,
+			Data: map[string]any{
+				"htmlUrl":       absoluteCanvasURL(quiz.HTMLURL),
+				"description":   quiz.Description,
+				"points":        quiz.PointsPossible,
+				"quizType":      quiz.QuizType,
+				"questionCount": quiz.QuestionCount,
+				"published":     quiz.Published,
+			},
+		})
+		position++
+	}
 	for _, raw := range pagesData {
 		var page rawCanvasPage
 		if json.Unmarshal(raw, &page) != nil || page.URL == "" {
@@ -825,22 +973,83 @@ func (c *Canvas) syncCourseDetails(ctx context.Context, courseID int64) error {
 		})
 		position++
 	}
+	seenDiscussion := map[int64]bool{}
 	for _, raw := range discussionsData {
 		var topic rawCanvasDiscussion
 		if json.Unmarshal(raw, &topic) != nil || topic.ID == 0 {
 			continue
 		}
+		seenDiscussion[topic.ID] = true
 		items = append(items, CanvasItem{
 			ID: canvasSourceID(courseID, "discussion", topic.ID), ParentID: nil, CourseID: courseID,
 			Name: topic.Title, Kind: "discussion", SourceID: stringPointer(strconv.FormatInt(topic.ID, 10)),
 			Position: position,
 			Data: map[string]any{
 				"htmlUrl":        absoluteCanvasURL(topic.HTMLURL),
-				"isAnnouncement": topic.IsAnnouncement,
+				"isAnnouncement": false,
 				"postedAt":       topic.PostedAt,
 			},
 		})
 		position++
+	}
+	for _, raw := range announcementsData {
+		var topic rawCanvasDiscussion
+		if json.Unmarshal(raw, &topic) != nil || topic.ID == 0 || seenDiscussion[topic.ID] {
+			continue
+		}
+		seenDiscussion[topic.ID] = true
+		items = append(items, CanvasItem{
+			ID: canvasSourceID(courseID, "discussion", topic.ID), ParentID: nil, CourseID: courseID,
+			Name: topic.Title, Kind: "discussion", SourceID: stringPointer(strconv.FormatInt(topic.ID, 10)),
+			Position: position,
+			Data: map[string]any{
+				"htmlUrl":        absoluteCanvasURL(topic.HTMLURL),
+				"isAnnouncement": true,
+				"postedAt":       topic.PostedAt,
+			},
+		})
+		position++
+	}
+
+	// 同一文件可能同时出现在 files 列表和模块条目里。这里只合并，不删除：
+	// 模块是独立视图（模块页签按模块分组），删掉模块条目会让「课件」「习题课」
+	// 这类只有模块、没有独立文件夹的模块变成空目录；文件页签由前端自己去重。
+	// 模块条目本身不带下载地址，把 files 列表里的 url/size/contentType 补进来，
+	// 否则每次预览都要再查一次文件详情。
+	{
+		fileData := map[string]CanvasItem{}
+		for _, item := range items {
+			if item.Kind == "file" && item.SourceID != nil && strings.Contains(item.ID, ":file:") {
+				fileData[*item.SourceID] = item
+			}
+		}
+		mergeInto := func(dst CanvasItem, src CanvasItem) CanvasItem {
+			merged := map[string]any{}
+			for key, value := range dst.Data {
+				merged[key] = value
+			}
+			for _, key := range []string{"url", "size", "contentType", "filename", "folderPath", "updatedAt"} {
+				if existing, ok := merged[key]; ok && existing != nil && existing != "" && existing != float64(0) {
+					continue
+				}
+				if value, ok := src.Data[key]; ok && value != nil && value != "" {
+					merged[key] = value
+				}
+			}
+			dst.Data = merged
+			return dst
+		}
+		for index, item := range items {
+			if item.Kind != "file" || item.SourceID == nil {
+				continue
+			}
+			if strings.Contains(item.ID, ":file:") {
+				continue
+			}
+			if source, ok := fileData[*item.SourceID]; ok {
+				items[index] = mergeInto(item, source)
+			}
+		}
 	}
 
 	syncedAt := Now()
@@ -881,6 +1090,11 @@ func nullableTextPtr(value *string) any {
 	return strings.TrimSpace(*value)
 }
 
+func folderPathOf(item CanvasItem) string {
+	value, _ := item.Data["folderPath"].(string)
+	return value
+}
+
 func stringPointer(value string) *string {
 	if value == "" {
 		return nil
@@ -888,12 +1102,23 @@ func stringPointer(value string) *string {
 	return &value
 }
 
+func isQuizAssignment(types []string) bool {
+	for _, value := range types {
+		if strings.EqualFold(strings.TrimSpace(value), "online_quiz") {
+			return true
+		}
+	}
+	return false
+}
+
 func moduleItemKind(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "file":
 		return "file"
-	case "assignment", "quiz":
+	case "assignment":
 		return "assignment"
+	case "quiz":
+		return "quiz"
 	case "page":
 		return "page"
 	case "discussion":
@@ -1109,13 +1334,16 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 	}
 	if strings.HasPrefix(rawURL, canvasOrigin()) {
 		canvasClient.applyAuth(request)
+		canvasXHRHeaders(request)
+	} else {
+		request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
 	}
-	request.Header.Set("User-Agent", "SJTU-Desktop/0.1")
 	response, err := client.Do(request)
 	if err != nil {
 		return "", fmt.Errorf("下载失败：%w", err)
 	}
 	var body io.ReadCloser
+	var expected int64
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		location := response.Header.Get("Location")
 		_ = response.Body.Close()
@@ -1132,8 +1360,10 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 			return "", fmt.Errorf("下载失败：HTTP %d", second.StatusCode)
 		}
 		body = second.Body
+		expected = second.ContentLength
 	} else if response.StatusCode == http.StatusOK {
 		body = response.Body
+		expected = response.ContentLength
 	} else {
 		_ = response.Body.Close()
 		if response.StatusCode == http.StatusUnauthorized {
@@ -1155,6 +1385,11 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 	}
 	if err := temp.Close(); err != nil {
 		return "", err
+	}
+	// 上游有时只给前一段就断流，read 仍正常返回 EOF；若期望长度已知但偏短，
+	// 视为下载不完整，不要落盘成缓存，否则会缓存一个打不开的半截文件。
+	if expected > 0 && written != expected {
+		return "", fmt.Errorf("下载不完整（%d/%d 字节），请重试", written, expected)
 	}
 	if err := os.Rename(tempName, target); err != nil {
 		return "", err
@@ -1198,6 +1433,8 @@ func (c *Canvas) ReadSource(ctx context.Context, id string) (DocumentContent, er
 		return c.readFile(ctx, item)
 	case "assignment":
 		return c.readAssignment(ctx, item)
+	case "quiz":
+		return c.readQuiz(ctx, item)
 	case "page":
 		return c.readPage(ctx, item)
 	case "discussion":
@@ -1239,6 +1476,15 @@ func (c *Canvas) readModuleItem(ctx context.Context, item CanvasItem) (DocumentC
 			}
 		}
 		return DocumentContent{}, errors.New("模块引用的作业尚未同步，请先同步课程")
+	case "quiz":
+		contentID := toInt64(item.Data["contentId"])
+		if contentID != 0 {
+			if target, ok := c.findSourceBySourceID(item.CourseID, "quiz", strconv.FormatInt(contentID, 10)); ok {
+				return c.readQuiz(ctx, target)
+			}
+			return c.readQuizID(ctx, item.CourseID, contentID, item.Name)
+		}
+		return DocumentContent{}, errors.New("模块引用的测验缺少 ID")
 	case "page":
 		pageURL, _ := item.Data["pageUrl"].(string)
 		if pageURL == "" {
@@ -1311,6 +1557,17 @@ func (c *Canvas) previewFile(ctx context.Context, item CanvasItem, name, content
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
 	format := formatOf(name, ext, false)
 	if known, ok := binaryExtensions[ext]; ok && proxyPreviewFormat(format) {
+		// 先看本地缓存：Canvas 的下载接口是 302 跳到对象存储，PDF 阅读器会发多次
+		// Range 请求，每走一次代理都要重新申请一次下载地址。
+		// 已缓存则直接用本地文件；未缓存则整份下载一次落盘后再本地预览。
+		cachePath := c.cachePath(item.CourseID, itemFileID(item), name)
+		if info, statErr := os.Stat(cachePath); statErr == nil && info.Size() > 0 {
+			return c.documentFromFile(cachePath, name, contentType, size, item.CourseID, itemFileID(item))
+		}
+		if target, err := c.downloadItem(ctx, item); err == nil && target != "" {
+			return c.documentFromFile(target, name, contentType, size, item.CourseID, itemFileID(item))
+		}
+		// 下载失败时退回流式代理，至少能让小文件或已软链的资源显示出来。
 		rawURL, _ := item.Data["url"].(string)
 		if rawURL == "" {
 			file, err := c.fetchFile(ctx, item.CourseID, itemFileID(item))
@@ -1398,11 +1655,11 @@ func documentFromLocalFile(media *MediaServer, pathValue, name, contentType stri
 
 func (c *Canvas) readAssignment(ctx context.Context, item CanvasItem) (DocumentContent, error) {
 	description, _ := item.Data["description"].(string)
-	if strings.TrimSpace(description) == "" {
-		client, err := c.client()
-		if err != nil {
-			return DocumentContent{}, err
-		}
+	client, clientErr := c.client()
+	if clientErr != nil && strings.TrimSpace(description) == "" {
+		return DocumentContent{}, clientErr
+	}
+	if strings.TrimSpace(description) == "" && client != nil {
 		var assignment rawCanvasAssignment
 		sourceID := ""
 		if item.SourceID != nil {
@@ -1412,6 +1669,9 @@ func (c *Canvas) readAssignment(ctx context.Context, item CanvasItem) (DocumentC
 			description = assignment.Description
 		}
 	}
+	if client != nil {
+		description = c.rewriteCanvasAssets(client, description)
+	}
 	return DocumentContent{
 		Title: item.Name, Format: "html", Text: description, ReadOnly: true, ModifiedAt: Now(),
 		Meta: map[string]any{
@@ -1420,6 +1680,135 @@ func (c *Canvas) readAssignment(ctx context.Context, item CanvasItem) (DocumentC
 			"score": item.Data["score"], "submittedAt": item.Data["submittedAt"],
 		},
 	}, nil
+}
+
+func (c *Canvas) readQuiz(ctx context.Context, item CanvasItem) (DocumentContent, error) {
+	sourceID := ""
+	if item.SourceID != nil {
+		sourceID = *item.SourceID
+	}
+	quizID, _ := strconv.ParseInt(sourceID, 10, 64)
+	if quizID == 0 {
+		return DocumentContent{}, errors.New("测验 ID 无效")
+	}
+	return c.readQuizID(ctx, item.CourseID, quizID, item.Name)
+}
+
+func (c *Canvas) readQuizID(ctx context.Context, courseID, quizID int64, fallbackTitle string) (DocumentContent, error) {
+	client, err := c.client()
+	if err != nil {
+		return DocumentContent{}, err
+	}
+	var quiz rawCanvasQuiz
+	if err := client.getOne(fmt.Sprintf("/courses/%d/quizzes/%d", courseID, quizID), nil, &quiz); err != nil {
+		return DocumentContent{}, err
+	}
+	// 测验的题目接口对普通账号返回 401，能读到的是成绩与提交记录。
+	score := any(nil)
+	attemptCount := 0
+	if submission, subErr := c.fetchQuizSubmission(ctx, client, courseID, quizID); subErr == nil && submission != nil {
+		if submission.KeptScore != nil {
+			score = *submission.KeptScore
+		} else if submission.Score != nil {
+			score = *submission.Score
+		}
+		if submission.Attempt != nil {
+			attemptCount = *submission.Attempt
+		}
+	}
+	// Canvas 里测验说明常为空、题目又不可读，纯正文会是一片空白。
+	// 这时生成一份结构化说明，至少把规则（截止、时长、次数、分数）交代清楚。
+	text := strings.TrimSpace(quiz.Description)
+	if text == "" {
+		var lines []string
+		lines = append(lines, "<p>"+htmlEscape(firstNonEmpty(quiz.Title, fallbackTitle))+"</p>")
+		lines = append(lines, "<ul>")
+		if quiz.DueAt != nil && strings.TrimSpace(*quiz.DueAt) != "" {
+			lines = append(lines, "<li>截止时间："+htmlEscape(formatCanvasTime(*quiz.DueAt))+"</li>")
+		}
+		if quiz.TimeLimit != nil && *quiz.TimeLimit > 0 {
+			lines = append(lines, fmt.Sprintf("<li>限时：%d 分钟</li>", *quiz.TimeLimit))
+		}
+		if quiz.AllowedAttempts != nil {
+			if *quiz.AllowedAttempts < 0 {
+				lines = append(lines, "<li>可尝试次数：不限</li>")
+			} else {
+				lines = append(lines, fmt.Sprintf("<li>可尝试次数：%d 次</li>", *quiz.AllowedAttempts))
+			}
+		}
+		if quiz.QuestionCount > 0 {
+			lines = append(lines, fmt.Sprintf("<li>题目数量：%d 题</li>", quiz.QuestionCount))
+		}
+		if quiz.PointsPossible != nil {
+			lines = append(lines, fmt.Sprintf("<li>满分：%v 分</li>", *quiz.PointsPossible))
+		}
+		if attemptCount > 0 && score != nil {
+			lines = append(lines, fmt.Sprintf("<li>我的成绩：%v / %v（已尝试 %d 次）</li>", score, pointsOf(quiz.PointsPossible), attemptCount))
+		} else if attemptCount > 0 {
+			lines = append(lines, fmt.Sprintf("<li>已尝试 %d 次</li>", attemptCount))
+		}
+		lines = append(lines, "</ul>")
+		lines = append(lines, "<p>测验题目需在 Canvas 中作答，点击右上角「在 Canvas 打开」进入。</p>")
+		text = strings.Join(lines, "\n")
+	}
+	return DocumentContent{
+		Title: firstNonEmpty(quiz.Title, fallbackTitle), Format: "html", Text: text,
+		ReadOnly: true, ModifiedAt: Now(),
+		Meta: map[string]any{
+			"kind": "quiz", "dueAt": quiz.DueAt, "lockAt": quiz.LockAt,
+			"htmlUrl": absoluteCanvasURL(quiz.HTMLURL), "points": quiz.PointsPossible,
+			"questionCount": quiz.QuestionCount, "quizType": quiz.QuizType,
+			"timeLimit": quiz.TimeLimit, "allowedAttempts": quiz.AllowedAttempts,
+			"attemptCount": attemptCount, "score": score,
+		},
+	}, nil
+}
+
+type rawQuizSubmission struct {
+	Attempt       *int     `json:"attempt"`
+	Score         *float64 `json:"score"`
+	KeptScore     *float64 `json:"kept_score"`
+	StartedAt     string   `json:"started_at"`
+	FinishedAt    string   `json:"finished_at"`
+	WorkflowState string   `json:"workflow_state"`
+}
+
+func (c *Canvas) fetchQuizSubmission(ctx context.Context, client *canvasClient, courseID, quizID int64) (*rawQuizSubmission, error) {
+	var payload struct {
+		QuizSubmissions []rawQuizSubmission `json:"quiz_submissions"`
+	}
+	if err := client.getOne(fmt.Sprintf("/courses/%d/quizzes/%d/submission", courseID, quizID), nil, &payload); err != nil {
+		return nil, err
+	}
+	if len(payload.QuizSubmissions) == 0 {
+		return nil, nil
+	}
+	return &payload.QuizSubmissions[0], nil
+}
+
+func pointsOf(points *float64) any {
+	if points == nil {
+		return ""
+	}
+	return *points
+}
+
+func htmlEscape(value string) string {
+	replacer := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "\"", "&quot;", "'", "&#39;")
+	return replacer.Replace(value)
+}
+
+func formatCanvasTime(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.In(time.Local).Format("2006年1月2日 15:04")
+		}
+	}
+	return trimmed
 }
 
 func (c *Canvas) readPage(ctx context.Context, item CanvasItem) (DocumentContent, error) {
@@ -1440,7 +1829,7 @@ func (c *Canvas) readPageURL(ctx context.Context, courseID int64, pageURL, fallb
 		return DocumentContent{}, err
 	}
 	return DocumentContent{
-		Title: firstNonEmpty(page.Title, fallbackTitle), Format: "html", Text: page.Body,
+		Title: firstNonEmpty(page.Title, fallbackTitle), Format: "html", Text: c.rewriteCanvasAssets(client, page.Body),
 		ReadOnly: true, ModifiedAt: page.UpdatedAt,
 		Meta: map[string]any{"kind": "page", "url": page.URL},
 	}, nil
@@ -1451,7 +1840,8 @@ func (c *Canvas) readDiscussion(ctx context.Context, item CanvasItem) (DocumentC
 	if item.SourceID != nil {
 		sourceID = *item.SourceID
 	}
-	return c.readDiscussionID(ctx, item.CourseID, toInt64String(sourceID), item.Name)
+	isAnnouncement, _ := item.Data["isAnnouncement"].(bool)
+	return c.readDiscussionContent(ctx, item.CourseID, toInt64String(sourceID), item.Name, isAnnouncement)
 }
 
 func toInt64String(value string) int64 {
@@ -1460,6 +1850,10 @@ func toInt64String(value string) int64 {
 }
 
 func (c *Canvas) readDiscussionID(ctx context.Context, courseID, topicID int64, fallbackTitle string) (DocumentContent, error) {
+	return c.readDiscussionContent(ctx, courseID, topicID, fallbackTitle, false)
+}
+
+func (c *Canvas) readDiscussionContent(ctx context.Context, courseID, topicID int64, fallbackTitle string, isAnnouncement bool) (DocumentContent, error) {
 	client, err := c.client()
 	if err != nil {
 		return DocumentContent{}, err
@@ -1468,11 +1862,65 @@ func (c *Canvas) readDiscussionID(ctx context.Context, courseID, topicID int64, 
 	if err := client.getOne(fmt.Sprintf("/courses/%d/discussion_topics/%d", courseID, topicID), nil, &topic); err != nil {
 		return DocumentContent{}, err
 	}
+	if !isAnnouncement {
+		isAnnouncement = topic.IsAnnouncement
+	}
 	return DocumentContent{
-		Title: firstNonEmpty(topic.Title, fallbackTitle), Format: "html", Text: topic.Message,
+		Title: firstNonEmpty(topic.Title, fallbackTitle), Format: "html", Text: c.rewriteCanvasAssets(client, topic.Message),
 		ReadOnly: true, ModifiedAt: topic.PostedAt,
-		Meta: map[string]any{"kind": "discussion", "htmlUrl": topic.HTMLURL, "isAnnouncement": topic.IsAnnouncement},
+		Meta: map[string]any{"kind": "discussion", "htmlUrl": topic.HTMLURL, "isAnnouncement": isAnnouncement},
 	}, nil
+}
+
+// Canvas 正文里的图片指向 oc.sjtu.edu.cn 上的鉴权端点（如 /courses/{id}/files/{id}/preview），
+// WebView 直接加载会 401；这里只把 src/srcset 改写到本地媒体代理，由它带上会话 Cookie 取回。
+// 正文里的普通链接（href）保持原样，交给前端按链接打开。
+var canvasAssetAttrPattern = regexp.MustCompile(`(?i)\b(src|srcset)="([^"]*)"`)
+
+func (c *Canvas) rewriteCanvasAssets(client *canvasClient, html string) string {
+	if html == "" || c.media == nil {
+		return html
+	}
+	origin := canvasOrigin()
+	proxy := func(raw string) string {
+		if !strings.HasPrefix(raw, origin) {
+			return raw
+		}
+		headers := client.authProxyHeaders(raw)
+		return c.media.AddProxyCached(raw, headers, &http.Client{Timeout: 0}, path.Base(raw), time.Hour)
+	}
+	rewrite := func(raw string) string {
+		target := strings.TrimSpace(raw)
+		if target == "" || strings.HasPrefix(strings.ToLower(target), "data:") {
+			return raw
+		}
+		if strings.HasPrefix(target, "//") {
+			target = "https:" + target
+		} else if strings.HasPrefix(target, "/") {
+			target = origin + target
+		}
+		return proxy(target)
+	}
+	return canvasAssetAttrPattern.ReplaceAllStringFunc(html, func(match string) string {
+		groups := canvasAssetAttrPattern.FindStringSubmatch(match)
+		if len(groups) != 3 {
+			return match
+		}
+		name, value := groups[1], groups[2]
+		if strings.EqualFold(name, "srcset") {
+			candidates := strings.Split(value, ",")
+			for index, candidate := range candidates {
+				parts := strings.Fields(candidate)
+				if len(parts) == 0 {
+					continue
+				}
+				parts[0] = rewrite(parts[0])
+				candidates[index] = strings.Join(parts, " ")
+			}
+			return name + `="` + strings.Join(candidates, ", ") + `"`
+		}
+		return name + `="` + rewrite(value) + `"`
+	})
 }
 
 func (c *Canvas) ArchiveCourse(courseID int64, archived bool) (CanvasState, error) {
@@ -1559,6 +2007,27 @@ func (c *Canvas) ExportCourseFiles(ctx context.Context, courseIDs []int64, dir s
 		files = append(files, fileRow{item: item, courseName: courseName, term: term})
 	}
 	_ = rows.Close()
+	// 同一文件既在 files 列表、又被模块引用，导出时只保留一条（优先带文件夹层级的），
+	// 否则会重复下载并写出同名冲突的副本。
+	{
+		seen := map[string]int{}
+		kept := files[:0]
+		for _, file := range files {
+			key := file.item.ID
+			if file.item.SourceID != nil {
+				key = fmt.Sprintf("%d:%s", file.item.CourseID, *file.item.SourceID)
+			}
+			if prev, ok := seen[key]; ok {
+				if folderPathOf(kept[prev].item) == "" && folderPathOf(file.item) != "" {
+					kept[prev] = file
+				}
+				continue
+			}
+			seen[key] = len(kept)
+			kept = append(kept, file)
+		}
+		files = kept
+	}
 	exported := 0
 	failed := []string{}
 	for index, file := range files {

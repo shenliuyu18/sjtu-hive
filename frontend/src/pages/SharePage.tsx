@@ -1,5 +1,6 @@
 import { Download, ExternalLink, LogOut, Search, Share2 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { createLatest } from '@/lib/latest';
 import { toast } from 'sonner';
 import { call } from '@/lib/bridge';
 import { cn } from '@/lib/cn';
@@ -115,6 +116,7 @@ export function SharePage() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [preview, setPreview] = useState<DocumentContent | null>(null);
+  const previewLatest = useRef(createLatest());
 
   // 后端个别分支可能返回 null（例如自动登录未取到会话），
   // 这里统一兜底成「未登录」，否则页面会停在加载态再也出不来。
@@ -302,13 +304,14 @@ export function SharePage() {
     const id = selectedMaterial ? idOf(selectedMaterial) : null;
     if (id === null || !selectedMaterial) return;
     setActionBusy(true);
+    const latest = previewLatest.current.begin();
     try {
       const doc = await call<DocumentContent>('share.preview', id, fileNameOf(selectedMaterial));
-      setPreview(doc);
+      if (latest.isCurrent()) setPreview(doc);
     } catch (cause) {
-      handleError(cause, '打开资料失败');
+      if (latest.isCurrent()) handleError(cause, '打开资料失败');
     } finally {
-      setActionBusy(false);
+      if (latest.isCurrent()) setActionBusy(false);
     }
   };
 

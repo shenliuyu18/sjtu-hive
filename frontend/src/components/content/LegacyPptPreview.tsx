@@ -1,6 +1,7 @@
 import { loadPptViewer, type MountedPptViewer, type PptViewerRuntime } from '@file-viewer/ppt';
 import { useEffect, useRef, useState } from 'react';
 import { Spinner } from '@/components/ui/Misc';
+import { fetchDocumentBytes } from '@/lib/doc-cache';
 
 let runtimePromise: Promise<PptViewerRuntime> | null = null;
 function viewerRuntime(): Promise<PptViewerRuntime> {
@@ -47,9 +48,7 @@ export function LegacyPptPreview({ url, zoom = 1 }: { url: string; zoom?: number
       try {
         let buffer = bufferRef.current?.url === url ? bufferRef.current.data : null;
         if (!buffer) {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) throw new Error(`读取 PowerPoint 文件失败（HTTP ${response.status}）`);
-          buffer = await response.arrayBuffer();
+          buffer = await fetchDocumentBytes(url, controller.signal);
           bufferRef.current = { url, data: buffer };
         }
         const runtime = await viewerRuntime();

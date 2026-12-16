@@ -71,6 +71,9 @@ object CampusSession {
             if (!HiveSession.isLoggedIn(context)) return@withContext false
             // 先确保 WebView 手上有 jAccount Cookie，否则 SSO 一定失败。
             HiveSession.restoreToWebView(context)
+            // 直接访问目标站点经常被跳去登录页；先让 jAccount 自己走一遍 SSO，
+            // 把新的 JAAuthCookie 种好，目标站点随后访问就能拿到有效会话。
+            loadAndWait(view, "https://jaccount.sjtu.edu.cn/jaccount/", timeoutMs)
             loadAndWait(view, "https://$host/", timeoutMs)
             if (host == "i.sjtu.edu.cn") {
                 // 教学网需要先打开登录页再走 /jaccountlogin，才会下发新的 JSESSIONID。
@@ -100,9 +103,11 @@ object CampusSession {
 
     /** 启动/回到前台时把所有主要站点续一遍，避免会话闲置过期后才被动补救。 */
     suspend fun refreshAll(context: Context, force: Boolean = false): Boolean = mutex.withLock {
+        // WebView 还没挂上（冷启动组合顺序）时不要占用节流窗口：
+        // 直接返回 false，让调用方稍后能立即再试一次。
+        if (webView == null || !HiveSession.isLoggedIn(context)) return@withLock false
         val now = System.currentTimeMillis()
         if (!force && now - lastFullRefresh < FULL_REFRESH_INTERVAL) return@withLock false
-        if (webView == null || !HiveSession.isLoggedIn(context)) return@withLock false
         lastFullRefresh = now
         var refreshed = false
         for (host in mainHosts) {

@@ -14,6 +14,7 @@ import {
   Video,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { lazy, Suspense } from 'react';
 import type { DocumentContent } from '@/lib/models';
 import { formatBytes, formatDate } from '@/lib/format';
 import { call } from '@/lib/bridge';
@@ -22,11 +23,39 @@ import { Badge, EmptyState, Spinner } from '@/components/ui/Misc';
 import { Button } from '@/components/ui/Button';
 import { HtmlFrame } from './HtmlFrame';
 import { MarkdownView } from './MarkdownView';
-import { DocxPreview } from './DocxPreview';
-import { SheetPreview } from './SheetPreview';
-import { PptxPreview } from './PptxPreview';
-import { LegacyDocPreview } from './LegacyDocPreview';
-import { LegacyPptPreview } from './LegacyPptPreview';
+
+// 文档类渲染器各自带上解析库（docx-preview / xlsx / pptx-preview 等），
+// 点开对应格式时再拉取，避免一进应用就加载全部预览依赖。
+const DocxPreview = lazy(() => import('./DocxPreview').then((m) => ({ default: m.DocxPreview })));
+const SheetPreview = lazy(() => import('./SheetPreview').then((m) => ({ default: m.SheetPreview })));
+const PptxPreview = lazy(() => import('./PptxPreview').then((m) => ({ default: m.PptxPreview })));
+const LegacyDocPreview = lazy(() =>
+  import('./LegacyDocPreview').then((m) => ({ default: m.LegacyDocPreview })),
+);
+const LegacyPptPreview = lazy(() =>
+  import('./LegacyPptPreview').then((m) => ({ default: m.LegacyPptPreview })),
+);
+
+const PREFETCH: Record<string, () => Promise<unknown>> = {
+  docx: () => import('./DocxPreview'),
+  xlsx: () => import('./SheetPreview'),
+  pptx: () => import('./PptxPreview'),
+  doc: () => import('./LegacyDocPreview'),
+  ppt: () => import('./LegacyPptPreview'),
+};
+
+/** 列表里出现文档后提前拉取对应预览组件，点开时就不必再等分包。 */
+export function prefetchPreview(format: string) {
+  void PREFETCH[format]?.()?.catch(() => undefined);
+}
+
+function PreviewFallback() {
+  return (
+    <div className="flex h-full items-center justify-center gap-2 text-xs text-ink-3">
+      <Spinner /> 正在加载预览组件…
+    </div>
+  );
+}
 
 function formatLabel(format: string) {
   const labels: Record<string, string> = {
@@ -114,12 +143,21 @@ function ImagePreview({
 
 function MetaBar({ doc }: { doc: DocumentContent }) {
   const meta = doc.meta ?? {};
-  if (meta.kind !== 'assignment' && meta.kind !== 'page' && meta.kind !== 'discussion') return null;
+  if (meta.kind !== 'assignment' && meta.kind !== 'quiz' && meta.kind !== 'page' && meta.kind !== 'discussion') return null;
   const dueAt = typeof meta.dueAt === 'string' ? meta.dueAt : null;
   const points = meta.points;
   const state = typeof meta.submissionState === 'string' ? meta.submissionState : null;
+  const questionCount = typeof meta.questionCount === 'number' ? meta.questionCount : 0;
   return (
     <div className="flex flex-wrap items-center gap-2 border-b border-line bg-surface-2 px-4 py-2 text-[0.68rem] text-ink-3">
+      {meta.kind === 'quiz' ? (
+        <>
+          <Badge variant="accent">测验</Badge>
+          {dueAt ? <span>截止 {formatDate(dueAt, 'M月d日 HH:mm')}</span> : <span>无截止时间</span>}
+          {questionCount > 0 ? <span>{questionCount} 题</span> : null}
+          {points !== null && points !== undefined ? <span>满分 {String(points)}</span> : null}
+        </>
+      ) : null}
       {meta.kind === 'assignment' ? (
         <>
           <Badge variant={state === 'submitted' || state === 'graded' ? 'success' : 'warning'}>
@@ -129,7 +167,9 @@ function MetaBar({ doc }: { doc: DocumentContent }) {
           {points !== null && points !== undefined ? <span>满分 {String(points)}</span> : null}
         </>
       ) : null}
-      {meta.kind === 'discussion' ? <Badge variant="accent">讨论</Badge> : null}
+      {meta.kind === 'discussion' ? (
+        meta.isAnnouncement === true ? <Badge variant="accent">公告</Badge> : <Badge variant="accent">讨论</Badge>
+      ) : null}
       {meta.kind === 'page' ? <Badge variant="neutral">课程页面</Badge> : null}
     </div>
   );
@@ -351,10 +391,15 @@ export function PreviewPane({
     <div
       className={cn(
         'flex h-full min-h-0 flex-col bg-surface',
-        fullscreen && 'fixed inset-0 z-[80] h-auto shadow-[var(--shadow-pop)]',
+        fullscreen && 'fixed inset-x-0 bottom-0 top-[var(--titlebar-h)] z-[80] shadow-[var(--shadow-pop)]',
       )}
     >
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-4 py-3">
+      <div
+        className={cn(
+          'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-surface px-4 py-3',
+          fullscreen && 'drag',
+        )}
+      >
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold text-ink" title={doc.title}>
             {doc.title}
@@ -366,7 +411,7 @@ export function PreviewPane({
             {doc.modifiedAt ? <span>· {formatDate(doc.modifiedAt, 'M月d日 HH:mm')}</span> : null}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="no-drag flex shrink-0 items-center gap-1.5">
           {actions}
           <Button
             size="sm"
@@ -382,7 +427,7 @@ export function PreviewPane({
       </div>
       <MetaBar doc={doc} />
       <div ref={bodyRef} className={cn('relative min-h-0 flex-1', !framed && 'overflow-hidden')}>
-        {body()}
+        <Suspense fallback={<PreviewFallback />}>{body()}</Suspense>
         {zoomable && !loading && !error ? (
           <div className="absolute bottom-4 right-4 z-20 flex items-center gap-0.5 rounded-full border border-line bg-surface/95 p-1 text-xs text-ink-2 shadow-[var(--shadow-pop)] backdrop-blur">
             <button

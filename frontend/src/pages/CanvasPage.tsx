@@ -15,7 +15,9 @@ import {
   FolderPlus,
   GraduationCap,
   Link2,
+  ListChecks,
   Loader2,
+  Megaphone,
   MoreHorizontal,
   RefreshCw,
   Search,
@@ -25,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { call, on } from '@/lib/bridge';
+import { createLatest } from '@/lib/latest';
 import type {
   CanvasCourse,
   CanvasItem,
@@ -41,9 +44,9 @@ import { Input } from '@/components/ui/Input';
 import { Dialog, DialogContent } from '@/components/ui/Dialog';
 import { Badge, Card, EmptyState, PageHeader, Spinner } from '@/components/ui/Misc';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/Tabs';
-import { PreviewPane } from '@/components/content/PreviewPane';
+import { PreviewPane, prefetchPreview } from '@/components/content/PreviewPane';
 
-type Tab = 'files' | 'assignments' | 'pages';
+type Tab = 'files' | 'modules' | 'assignments' | 'announcements' | 'pages';
 
 function itemData(item: CanvasItem, key: string): unknown {
   return item.data?.[key];
@@ -70,6 +73,7 @@ function FileGlyph({ item, className }: { item: CanvasItem; className?: string }
   if (item.kind === 'module') return <BookOpen className={cn('size-4 text-accent', className)} />;
   if (item.kind === 'link') return <Link2 className={cn('size-4 text-ink-3', className)} />;
   if (item.kind === 'assignment') return <CheckCircle2 className={cn('size-4 text-success', className)} />;
+  if (item.kind === 'quiz') return <ListChecks className={cn('size-4 text-warning', className)} />;
   if (item.kind === 'page' || item.kind === 'discussion')
     return <FileText className={cn('size-4 text-ink-3', className)} />;
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'].includes(ext))
@@ -79,10 +83,29 @@ function FileGlyph({ item, className }: { item: CanvasItem; className?: string }
 }
 
 function sortTree(left: CanvasItem, right: CanvasItem) {
-  const leftContainer = left.kind === 'folder' || left.kind === 'module';
-  const rightContainer = right.kind === 'folder' || right.kind === 'module';
+  const leftContainer = left.kind === 'folder';
+  const rightContainer = right.kind === 'folder';
   if (leftContainer !== rightContainer) return leftContainer ? -1 : 1;
   return left.name.localeCompare(right.name, 'zh-CN');
+}
+
+function moduleKindLabel(kind: CanvasItem['kind']): string {
+  switch (kind) {
+    case 'file':
+      return '文件';
+    case 'page':
+      return '页面';
+    case 'assignment':
+      return '作业';
+    case 'quiz':
+      return '测验';
+    case 'discussion':
+      return '讨论';
+    case 'link':
+      return '链接';
+    default:
+      return '条目';
+  }
 }
 
 function TreeRow({
@@ -175,6 +198,7 @@ export function CanvasPage() {
   const [preview, setPreview] = useState<DocumentContent | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const previewLatest = useRef(createLatest());
   const [syncingAll, setSyncingAll] = useState(false);
   const [syncingCourse, setSyncingCourse] = useState<number | null>(null);
   const [exporting, setExporting] = useState(false);
@@ -233,6 +257,14 @@ export function CanvasPage() {
     () => (state?.items ?? []).filter((item) => item.courseId === selectedCourseId),
     [state?.items, selectedCourseId],
   );
+
+  // 切到某个课程后先预取该课程会出现的预览组件。
+  useEffect(() => {
+    const formats = new Set(
+      courseItems.map((item) => (item.name.split('.').pop() ?? '').toLowerCase()),
+    );
+    formats.forEach((ext) => prefetchPreview(ext));
+  }, [courseItems]);
   const selectedItem = courseItems.find((item) => item.id === selectedItemId) ?? null;
 
   const visibleCourses = useMemo(() => {
@@ -260,13 +292,38 @@ export function CanvasPage() {
   }, [grouped, query]);
 
   const fileItems = useMemo(() => {
-    const items = courseItems.filter(
-      (item) => item.kind === 'folder' || item.kind === 'module' || item.kind === 'file' || item.kind === 'link',
+    // 文件页签只放文件夹与文件列表里的文件：模块及其条目在「模块」页签单独展示。
+    // 同一文件可能既在 files 列表、又被模块引用，按文件 ID 去重避免出现两次。
+    const moduleIds = new Set(
+      courseItems.filter((item) => item.kind === 'module').map((item) => item.id),
     );
+    const seen = new Set<string>();
+    const items: CanvasItem[] = [];
+    for (const item of courseItems) {
+      if (item.kind === 'folder') {
+        items.push(item);
+        continue;
+      }
+      if (item.kind === 'file') {
+        if (item.parentId && moduleIds.has(item.parentId)) continue;
+        const idKey = String(item.sourceId ?? item.id);
+        if (seen.has(idKey)) continue;
+        seen.add(idKey);
+        items.push(item);
+        continue;
+      }
+      if (item.kind === 'link' && !item.parentId) {
+        items.push(item);
+      }
+    }
     if (!query.trim()) return items;
     const text = query.trim().toLowerCase();
     return items.filter((item) => item.name.toLowerCase().includes(text));
   }, [courseItems, query]);
+  const moduleItems = useMemo(
+    () => courseItems.filter((item) => item.kind === 'module'),
+    [courseItems],
+  );
   const rootFiles = fileItems.filter((item) => item.parentId === null).sort(sortTree);
   useEffect(() => {
     if (!selectedCourseId) return;
@@ -275,20 +332,71 @@ export function CanvasPage() {
     );
     setExpanded(new Set(containers.map((item) => item.id)));
   }, [selectedCourseId, courseItems.length]);
-  const assignments = useMemo(
+  const assignments = useMemo(() => {
+    // 同一作业/测验可能既是顶层条目、又被模块引用。作业页签只放顶层条目，
+    // 按 sourceId 去重，避免同一作业显示两遍。
+    const seen = new Set<string>();
+    return courseItems
+      .filter((item) => (item.kind === 'assignment' || item.kind === 'quiz') && !item.parentId)
+      .filter((item) => {
+        const key = `${item.kind}:${item.sourceId ?? item.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => (a.dueAt ?? '9999').localeCompare(b.dueAt ?? '9999'));
+  }, [courseItems]);
+  const pages = useMemo(() => {
+    const seen = new Set<string>();
+    return courseItems
+      .filter(
+        (item) =>
+          (item.kind === 'page' || (item.kind === 'discussion' && !itemData(item, 'isAnnouncement'))) &&
+          !item.parentId,
+      )
+      .filter((item) => {
+        const key = `${item.kind}:${item.sourceId ?? item.id}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  }, [courseItems]);
+  const announcements = useMemo(() => {
+    const seen = new Set<string>();
+    return courseItems
+      .filter((item) => item.kind === 'discussion' && itemData(item, 'isAnnouncement') && !item.parentId)
+      .filter((item) => {
+        const key = String(item.sourceId ?? item.id);
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => itemText(b, 'postedAt').localeCompare(itemText(a, 'postedAt')));
+  }, [courseItems]);
+  const moduleGroups = useMemo(
     () =>
-      courseItems
-        .filter((item) => item.kind === 'assignment')
-        .sort((a, b) => (a.dueAt ?? '9999').localeCompare(b.dueAt ?? '9999')),
-    [courseItems],
+      moduleItems.map((module) => ({
+        module,
+        children: courseItems
+          .filter((item) => item.parentId === module.id)
+          .sort((a, b) => (a.position ?? 0) - (b.position ?? 0)),
+      })),
+    [moduleItems, courseItems],
   );
-  const pages = useMemo(
-    () =>
-      courseItems
-        .filter((item) => item.kind === 'page' || item.kind === 'discussion')
-        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN')),
-    [courseItems],
-  );
+  const filteredModuleGroups = useMemo(() => {
+    const text = query.trim().toLowerCase();
+    if (!text) return moduleGroups;
+    return moduleGroups
+      .map((group) => ({
+        module: group.module,
+        children: group.children.filter((item) => item.name.toLowerCase().includes(text)),
+      }))
+      .filter(
+        (group) =>
+          group.module.name.toLowerCase().includes(text) || group.children.length > 0,
+      );
+  }, [moduleGroups, query]);
 
   const openPreview = async (item: CanvasItem) => {
     if (item.kind === 'folder' || item.kind === 'module') {
@@ -304,13 +412,16 @@ export function CanvasPage() {
     setPreview(null);
     setPreviewError(null);
     setPreviewLoading(true);
+    const latest = previewLatest.current.begin();
     try {
       const doc = await call<DocumentContent>('canvas.read', item.id);
-      setPreview(doc);
+      if (latest.isCurrent()) setPreview(doc);
     } catch (cause) {
-      setPreviewError(cause instanceof Error ? cause.message : String(cause));
+      if (latest.isCurrent()) {
+        setPreviewError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setPreviewLoading(false);
+      if (latest.isCurrent()) setPreviewLoading(false);
     }
   };
 
@@ -323,12 +434,17 @@ export function CanvasPage() {
     if (!item) return;
     canvasRouteRef.current = id;
     setSelectedCourseId(item.courseId);
+    const parentIsModule = item.parentId ? state.items.some((entry) => entry.id === item.parentId && entry.kind === 'module') : false;
     setTab(
-      item.kind === 'assignment'
+      item.kind === 'assignment' || item.kind === 'quiz'
         ? 'assignments'
-        : item.kind === 'page' || item.kind === 'discussion'
-          ? 'pages'
-          : 'files',
+        : item.kind === 'discussion' && itemData(item, 'isAnnouncement')
+          ? 'announcements'
+          : item.kind === 'page' || item.kind === 'discussion'
+            ? 'pages'
+            : parentIsModule
+              ? 'modules'
+              : 'files',
     );
     navigate('canvas', {});
     void openPreview(item);
@@ -564,6 +680,59 @@ export function CanvasPage() {
         </div>
       );
     }
+    if (tab === 'modules') {
+      if (filteredModuleGroups.length === 0) {
+        return (
+          <div className="flex h-full flex-col">
+            {syncError}
+            <EmptyState
+              icon={BookOpen}
+              title={query.trim() ? '没有匹配的模块' : '这门课程没有模块'}
+              description="Canvas 教师用模块组织的章节会出现在这里。"
+            />
+          </div>
+        );
+      }
+      return (
+        <div className="flex h-full min-h-0 flex-col">
+          {syncError}
+          <div className="scroll-thin min-h-0 flex-1 space-y-2 overflow-y-auto p-3">
+            {filteredModuleGroups.map(({ module, children }) => (
+              <div key={module.id} className="overflow-hidden rounded-lg border border-line bg-surface">
+                <div className="flex items-center gap-2 border-b border-line bg-surface-2 px-3 py-2">
+                  <BookOpen className="size-3.5 text-accent" />
+                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-ink">{module.name}</span>
+                  <span className="shrink-0 text-[0.62rem] text-ink-3">{children.length} 项</span>
+                </div>
+                {children.length === 0 ? (
+                  <div className="px-3 py-2 text-[0.66rem] text-ink-3">模块内没有条目</div>
+                ) : (
+                  <div className="divide-y divide-line">
+                    {children.map((child) => (
+                      <button
+                        key={child.id}
+                        type="button"
+                        onClick={() => void openPreview(child)}
+                        className={cn(
+                          'flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-hover',
+                          selectedItemId === child.id ? 'bg-selected text-accent' : 'text-ink-2 hover:text-ink',
+                        )}
+                      >
+                        <FileGlyph item={child} />
+                        <span className="min-w-0 flex-1 truncate">{child.name}</span>
+                        <span className="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[0.6rem] text-ink-3">
+                          {moduleKindLabel(child.kind)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
     if (tab === 'assignments') {
       if (assignments.length === 0) {
         return (
@@ -572,7 +741,7 @@ export function CanvasPage() {
             <EmptyState
               icon={CheckCircle2}
               title="暂无作业"
-              description="同步课程后，Canvas 作业与截止时间会出现在这里。"
+              description="同步课程后，Canvas 作业、测验与截止时间会出现在这里。"
             />
           </div>
         );
@@ -582,8 +751,10 @@ export function CanvasPage() {
           {syncError}
           <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
           {assignments.map((item) => {
+            const isQuiz = item.kind === 'quiz';
             const submissionState = itemText(item, 'submissionState');
             const points = itemNumber(item, 'points');
+            const questionCount = itemNumber(item, 'questionCount');
             const done = submissionState === 'submitted' || submissionState === 'graded' || submissionState === 'pending_review';
             return (
               <button
@@ -596,7 +767,9 @@ export function CanvasPage() {
                 )}
               >
                 <div className="mt-0.5">
-                  {done ? (
+                  {isQuiz ? (
+                    <ListChecks className="size-4 text-warning" />
+                  ) : done ? (
                     <CheckCircle2 className="size-4 text-success" />
                   ) : (
                     <CheckCircle2 className="size-4 text-ink-3" />
@@ -605,18 +778,23 @@ export function CanvasPage() {
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-xs font-medium text-ink">{item.name}</span>
-                    <Badge variant={done ? 'success' : submissionState === 'unsubmitted' ? 'warning' : 'neutral'}>
-                      {submissionLabel(submissionState)}
-                    </Badge>
+                    {isQuiz ? (
+                      <Badge variant="accent">测验</Badge>
+                    ) : (
+                      <Badge variant={done ? 'success' : submissionState === 'unsubmitted' ? 'warning' : 'neutral'}>
+                        {submissionLabel(submissionState)}
+                      </Badge>
+                    )}
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-2 text-[0.66rem] text-ink-3">
                     {item.dueAt ? (
-                      <span className={cn(!done && new Date(item.dueAt) < new Date() && 'text-danger')}>
+                      <span className={cn(!done && !isQuiz && new Date(item.dueAt) < new Date() && 'text-danger')}>
                         截止 {formatDate(item.dueAt, 'M月d日 HH:mm')}
                       </span>
                     ) : (
                       <span>无截止时间</span>
                     )}
+                    {isQuiz && questionCount > 0 ? <span>{questionCount} 题</span> : null}
                     {points > 0 ? <span>满分 {points}</span> : null}
                   </div>
                 </div>
@@ -624,6 +802,50 @@ export function CanvasPage() {
               </button>
             );
           })}
+          </div>
+        </div>
+      );
+    }
+    if (tab === 'announcements') {
+      if (announcements.length === 0) {
+        return (
+          <div className="flex h-full flex-col">
+            {syncError}
+            <EmptyState
+              icon={Megaphone}
+              title="暂无公告"
+              description="课程公告会出现在这里；若 Canvas 里确有公告，请点右上角「同步」刷新。"
+            />
+          </div>
+        );
+      }
+      return (
+        <div className="flex h-full min-h-0 flex-col">
+          {syncError}
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto">
+            {announcements.map((item) => {
+              const postedAt = itemText(item, 'postedAt');
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => void openPreview(item)}
+                  className={cn(
+                    'flex w-full items-start gap-3 border-b border-line px-4 py-3 text-left transition-colors hover:bg-hover',
+                    selectedItemId === item.id && 'bg-selected/60',
+                  )}
+                >
+                  <Megaphone className="mt-0.5 size-4 shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-medium text-ink">{item.name}</div>
+                    <div className="mt-0.5 text-[0.66rem] text-ink-3">
+                      {postedAt ? `发布于 ${formatDate(postedAt, 'M月d日 HH:mm')}` : '公告'}
+                    </div>
+                  </div>
+                  <ChevronRight className="mt-1 size-3.5 shrink-0 text-ink-3" />
+                </button>
+              );
+            })}
           </div>
         </div>
       );
@@ -865,7 +1087,9 @@ export function CanvasPage() {
               <Tabs value={tab} onValueChange={(value) => setTab(value as Tab)}>
                 <TabsList>
                   <TabsTrigger value="files">文件 {fileItems.length ? `(${fileItems.length})` : ''}</TabsTrigger>
-                  <TabsTrigger value="assignments">作业 {assignments.length ? `(${assignments.length})` : ''}</TabsTrigger>
+                  <TabsTrigger value="modules">模块 {moduleItems.length ? `(${moduleItems.length})` : ''}</TabsTrigger>
+                  <TabsTrigger value="assignments">作业/测验 {assignments.length ? `(${assignments.length})` : ''}</TabsTrigger>
+                  <TabsTrigger value="announcements">公告 {announcements.length ? `(${announcements.length})` : ''}</TabsTrigger>
                   <TabsTrigger value="pages">页面/讨论 {pages.length ? `(${pages.length})` : ''}</TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -896,7 +1120,7 @@ export function CanvasPage() {
                         </Button>
                       </>
                     ) : null}
-                    {selectedItem && ['assignment', 'page', 'discussion'].includes(selectedItem.kind) ? (
+                    {selectedItem && ['assignment', 'quiz', 'page', 'discussion'].includes(selectedItem.kind) ? (
                       <Button size="sm" variant="ghost" onClick={() => openInCanvas(selectedItem)} title="在 Canvas 打开">
                         <ExternalLink className="size-3.5" />
                       </Button>

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -146,6 +147,14 @@ func TestMediaServerRange(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Stop()
+	parsed, err := url.Parse(server.BaseURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := strconv.Atoi(parsed.Port())
+	if _, blocked := blockedWebViewPorts[port]; blocked {
+		t.Fatalf("media server bound to WebView-blocked port %d", port)
+	}
 	raw := server.AddBytes([]byte("hello world"), "hello.txt", "text/plain", time.Hour)
 	response, err := http.Get(raw)
 	if err != nil {
@@ -400,17 +409,29 @@ func TestCanvasEndToEnd(t *testing.T) {
 		case "/api/v1/courses/1/files":
 			_, _ = w.Write([]byte(`[{"id":101,"display_name":"lecture.pdf","filename":"lecture.pdf","content_type":"application/pdf","size":7,"folder_id":11,"url":"/files/101/download"}]`))
 		case "/api/v1/courses/1/modules":
-			_, _ = w.Write([]byte(`[{"id":20,"name":"Week 1","position":1,"items":[]}]`))
+			_, _ = w.Write([]byte(`[{"id":20,"name":"Week 1","position":1,"items":[{"id":201,"type":"File","title":"lecture.pdf","content_id":101},{"id":202,"type":"Page","title":"Syllabus","page_url":"syllabus"},{"id":203,"type":"Quiz","title":"Quiz 1","content_id":90}]}]`))
+		case "/api/v1/courses/1/quizzes":
+			_, _ = w.Write([]byte(`[{"id":90,"title":"Quiz 1","description":"<p>quiz intro</p>","quiz_type":"assignment","question_count":3,"points_possible":10,"due_at":"2026-11-05T15:59:00Z","published":true,"html_url":"https://oc.sjtu.edu.cn/courses/1/quizzes/90"}]`))
+		case "/api/v1/courses/1/quizzes/90":
+			_, _ = w.Write([]byte(`{"id":90,"title":"Quiz 1","description":"<p>quiz intro</p>","quiz_type":"assignment","question_count":3,"points_possible":10,"due_at":"2026-11-05T15:59:00Z","html_url":"https://oc.sjtu.edu.cn/courses/1/quizzes/90"}`))
 		case "/api/v1/courses/1/assignments":
 			_, _ = w.Write([]byte(`[{"id":30,"name":"HW1","description":"<p>do it</p>","due_at":"2026-10-30T15:59:00Z","html_url":"https://oc.sjtu.edu.cn/courses/1/assignments/30","points_possible":100,"submission":{"workflow_state":"unsubmitted"}}]`))
 		case "/api/v1/courses/1/pages":
 			_, _ = w.Write([]byte(`[{"page_id":1,"url":"syllabus","title":"Syllabus","updated_at":"2026-10-01T00:00:00Z"}]`))
 		case "/api/v1/courses/1/discussion_topics":
-			_, _ = w.Write([]byte(`[{"id":40,"title":"Announcement","message":"hello","posted_at":"2026-10-01T00:00:00Z","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/40","is_announcement":true}]`))
+			// 学生视角：不带 only_announcements 只返回讨论，带 true 才返回公告。
+			// 讨论接口不返回 is_announcement 字段，客户端必须靠查询参数区分。
+			if r.URL.Query().Get("only_announcements") == "true" {
+				_, _ = w.Write([]byte(`[{"id":41,"title":"Announcement","message":"<p>hello</p>","posted_at":"2026-10-01T00:00:00Z","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/41"}]`))
+			} else {
+				_, _ = w.Write([]byte(`[{"id":40,"title":"Week 1 discussion","message":"<p>talk</p>","posted_at":"2026-10-02T00:00:00Z","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/40"}]`))
+			}
 		case "/api/v1/courses/1/pages/syllabus":
 			_, _ = w.Write([]byte(`{"page_id":1,"url":"syllabus","title":"Syllabus","body":"<p>page body</p>"}`))
 		case "/api/v1/courses/1/discussion_topics/40":
-			_, _ = w.Write([]byte(`{"id":40,"title":"Announcement","message":"<p>hello</p>","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/40","is_announcement":true}`))
+			_, _ = w.Write([]byte(`{"id":40,"title":"Week 1 discussion","message":"<p>talk</p>","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/40"}`))
+		case "/api/v1/courses/1/discussion_topics/41":
+			_, _ = w.Write([]byte(`{"id":41,"title":"Announcement","message":"<p>hello announcement</p><p><img src=\"/courses/1/files/101/preview\" alt=\"pic\"></p>","html_url":"https://oc.sjtu.edu.cn/courses/1/discussion_topics/41"}`))
 		case "/files/101/download":
 			http.Redirect(w, r, server.URL+"/s3/lecture.pdf", http.StatusFound)
 		case "/s3/lecture.pdf":
@@ -464,6 +485,86 @@ func TestCanvasEndToEnd(t *testing.T) {
 	file, err := canvas.ReadSource(ctx, "c1:file:101")
 	if err != nil || file.Format != "pdf" || file.ResourceURL == "" {
 		t.Fatalf("file read: %v %#v", err, file)
+	}
+	// 模块条目必须保留：曾被按文件 ID 去重吞掉，导致「课件」这类只有模块的目录显示为空。
+	// 模块里的文件和页面条目都要在，模块下的文件条目还要能直接拿到下载地址。
+	var moduleFile, modulePage *CanvasItem
+	for index := range state.Items {
+		item := state.Items[index]
+		if item.ID == "c1:module:20:item:201" {
+			moduleFile = &state.Items[index]
+		}
+		if item.ID == "c1:module:20:item:202" {
+			modulePage = &state.Items[index]
+		}
+	}
+	if moduleFile == nil || modulePage == nil {
+		t.Fatalf("module items dropped: file=%v page=%v", moduleFile != nil, modulePage != nil)
+	}
+	if url, _ := moduleFile.Data["url"].(string); url == "" {
+		t.Fatalf("module file item missing download url: %#v", moduleFile.Data)
+	}
+	if modulePage.Kind != "page" {
+		t.Fatalf("module page item kind = %q", modulePage.Kind)
+	}
+	// 测验要作为独立类型入库（此前被当成作业，点击后报“暂不支持”），
+	// 顶层条目要能读到正文，模块内的测验项也要能读到。
+	var topQuiz, moduleQuiz *CanvasItem
+	for index := range state.Items {
+		switch state.Items[index].ID {
+		case "c1:quiz:90":
+			topQuiz = &state.Items[index]
+		case "c1:module:20:item:203":
+			moduleQuiz = &state.Items[index]
+		}
+	}
+	if topQuiz == nil || topQuiz.Kind != "quiz" {
+		t.Fatalf("top-level quiz missing or wrong kind: %#v", topQuiz)
+	}
+	if moduleQuiz == nil || moduleQuiz.Kind != "quiz" {
+		t.Fatalf("module quiz item missing or wrong kind: %#v", moduleQuiz)
+	}
+	quizDoc, err := canvas.ReadSource(ctx, "c1:quiz:90")
+	if err != nil || !strings.Contains(quizDoc.Text, "quiz intro") {
+		t.Fatalf("quiz read: %v %#v", err, quizDoc)
+	}
+	moduleQuizDoc, err := canvas.ReadSource(ctx, "c1:module:20:item:203")
+	if err != nil || !strings.Contains(moduleQuizDoc.Text, "quiz intro") {
+		t.Fatalf("module quiz read: %v %#v", err, moduleQuizDoc)
+	}
+	// 公告与讨论是两条不同来源（讨论接口按 only_announcements 区分），都要入库，
+	// 且公告要标记为 isAnnouncement ——此前只拉了讨论，学生端的公告整批丢失。
+	var discussionItem, announcementItem *CanvasItem
+	for index := range state.Items {
+		switch state.Items[index].ID {
+		case "c1:discussion:40":
+			discussionItem = &state.Items[index]
+		case "c1:discussion:41":
+			announcementItem = &state.Items[index]
+		}
+	}
+	if discussionItem == nil || announcementItem == nil {
+		t.Fatalf("discussion/announcement missing: disc=%v ann=%v", discussionItem != nil, announcementItem != nil)
+	}
+	if v, _ := discussionItem.Data["isAnnouncement"].(bool); v {
+		t.Fatalf("discussion wrongly marked as announcement")
+	}
+	if v, _ := announcementItem.Data["isAnnouncement"].(bool); !v {
+		t.Fatalf("announcement not marked: %#v", announcementItem.Data)
+	}
+	announcementDoc, err := canvas.ReadSource(ctx, "c1:discussion:41")
+	if err != nil || !strings.Contains(announcementDoc.Text, "hello announcement") {
+		t.Fatalf("announcement read: %v %#v", err, announcementDoc)
+	}
+	// 正文图片指向 Canvas 鉴权端点，必须改写成本地媒体代理，否则 WebView 加载会 401。
+	if strings.Contains(announcementDoc.Text, `src="/courses/1/files/101/preview"`) {
+		t.Fatalf("announcement image src not rewritten: %s", announcementDoc.Text)
+	}
+	if !strings.Contains(announcementDoc.Text, "/r/") {
+		t.Fatalf("announcement image not routed via media proxy: %s", announcementDoc.Text)
+	}
+	if v, _ := announcementDoc.Meta["isAnnouncement"].(bool); !v {
+		t.Fatalf("announcement doc meta missing isAnnouncement: %#v", announcementDoc.Meta)
 	}
 	exportDir := filepath.Join(dir, "export")
 	result, err := canvas.ExportCourseFiles(ctx, []int64{1}, exportDir)

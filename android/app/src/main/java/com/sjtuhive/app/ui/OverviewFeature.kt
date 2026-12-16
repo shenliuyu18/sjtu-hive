@@ -50,6 +50,7 @@ import com.sjtuhive.app.data.MailSummary
 import com.sjtuhive.app.data.PortalMessage
 import com.sjtuhive.app.data.SchoolCalendarApi
 import com.sjtuhive.app.data.SchoolEvent
+import kotlinx.coroutines.async
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -102,26 +103,36 @@ fun OverviewScreen(
             return@LaunchedEffect
         }
         loading = true
-        runCatching {
-            val api = HiveApi(context)
-            val groups = api.groups()
-            val unreadGroups = groups.filter { it.unread > 0 }.sortedByDescending { it.unread }
-            unread = groups.sumOf { it.unread }
-            val target = unreadGroups.firstOrNull() ?: groups.firstOrNull()
-            recent = target?.let { api.messages(it, 3) } ?: emptyList()
-        }
-        runCatching {
-            SchoolCalendarApi(context).events(
-                today.atStartOfDay(),
-                today.plusDays(1).atStartOfDay(),
-            )
-        }.onSuccess { todayEvents = it }
-        runCatching { ExamApi(context).upcoming() }
-            .onSuccess { exams ->
-                nextExam = exams.firstOrNull { exam ->
-                    exam.startAt == null || exam.startAt.isAfter(LocalDateTime.now())
-                }
+        // 门户消息、今日日程、考试三路互不依赖，并发拉取，首屏等待取最慢的那一路。
+        val portalDeferred = async {
+            runCatching {
+                val api = HiveApi(context)
+                val groups = api.groups()
+                val unreadGroups = groups.filter { it.unread > 0 }.sortedByDescending { it.unread }
+                val target = unreadGroups.firstOrNull() ?: groups.firstOrNull()
+                groups.sumOf { it.unread } to (target?.let { api.messages(it, 3) } ?: emptyList())
             }
+        }
+        val eventsDeferred = async {
+            runCatching {
+                SchoolCalendarApi(context).events(
+                    today.atStartOfDay(),
+                    today.plusDays(1).atStartOfDay(),
+                )
+            }
+        }
+        val examsDeferred = async { runCatching { ExamApi(context).upcoming() } }
+
+        portalDeferred.await().onSuccess { (total, messages) ->
+            unread = total
+            recent = messages
+        }
+        eventsDeferred.await().onSuccess { todayEvents = it }
+        examsDeferred.await().onSuccess { exams ->
+            nextExam = exams.firstOrNull { exam ->
+                exam.startAt == null || exam.startAt.isAfter(LocalDateTime.now())
+            }
+        }
         HiveUiCache.overview = HiveUiCache.Overview(
             unread = unread,
             recent = recent,
@@ -169,7 +180,7 @@ fun OverviewScreen(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = 120.dp),
+            .padding(start = 20.dp, end = 20.dp, top = 20.dp, bottom = HiveTabBottomInset),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(

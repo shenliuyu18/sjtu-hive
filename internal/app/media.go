@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -51,8 +52,32 @@ type MediaServer struct {
 	once       sync.Once
 }
 
+// Chromium/WebView2 禁止访问一批端口（ERR_UNSAFE_PORT），本地资源服务若随机
+// 落进这些端口，前端加载 /r/ 预览会被直接拦下。这里只列出 1024 以上、
+// 可能被 ephemeral 范围分配到的禁用端口。
+var blockedWebViewPorts = map[int]struct{}{
+	2049: {}, 3659: {}, 4045: {}, 5060: {}, 5061: {}, 6000: {}, 6566: {},
+	6665: {}, 6666: {}, 6667: {}, 6668: {}, 6669: {}, 6697: {},
+	10080: {},
+}
+
+func listenLocal() (net.Listener, error) {
+	for attempt := 0; attempt < 20; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		if _, blocked := blockedWebViewPorts[port]; !blocked {
+			return listener, nil
+		}
+		_ = listener.Close()
+	}
+	return nil, fmt.Errorf("无法分配可用的本地资源端口")
+}
+
 func NewMediaServer() (*MediaServer, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := listenLocal()
 	if err != nil {
 		return nil, err
 	}
@@ -372,11 +397,54 @@ func (s *MediaServer) serveProxy(w http.ResponseWriter, r *http.Request, item *m
 		}
 	}
 	upstream.Header.Set("Accept-Encoding", "identity")
-	response, err := item.client.Do(upstream)
+	started := time.Now()
+	upstreamHost := upstream.URL.Host
+	// 手动跟随重定向并记录每一跳耗时：Canvas 的下载接口有时单跳就要等数秒，
+	// 日志里能直接看出卡在哪个上游，便于排查“预览很慢”。
+	manual := &http.Client{
+		Transport: item.client.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	hopStart := time.Now()
+	response, err := manual.Do(upstream)
 	if err != nil {
 		http.Error(w, "上游请求失败", http.StatusBadGateway)
 		return
 	}
+	slowestHop := upstreamHost
+	slowestHopMs := time.Since(hopStart).Milliseconds()
+	hops := 0
+	for response.StatusCode >= 300 && response.StatusCode < 400 && hops < 5 {
+		location := response.Header.Get("Location")
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+		_ = response.Body.Close()
+		if location == "" {
+			break
+		}
+		next, reqErr := http.NewRequestWithContext(r.Context(), r.Method, location, nil)
+		if reqErr != nil {
+			break
+		}
+		for key, values := range item.headers {
+			for _, value := range values {
+				next.Header.Add(key, value)
+			}
+		}
+		hopStart = time.Now()
+		response, err = manual.Do(next)
+		if err != nil {
+			http.Error(w, "上游请求失败", http.StatusBadGateway)
+			return
+		}
+		if ms := time.Since(hopStart).Milliseconds(); ms > slowestHopMs {
+			slowestHopMs = ms
+			slowestHop = next.URL.Host
+		}
+		hops++
+	}
+	firstByte := time.Since(started)
 	defer response.Body.Close()
 	for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified", "ETag"} {
 		if value := response.Header.Get(key); value != "" {
@@ -390,7 +458,12 @@ func (s *MediaServer) serveProxy(w http.ResponseWriter, r *http.Request, item *m
 	if r.Method == http.MethodHead {
 		return
 	}
-	_, _ = io.Copy(w, response.Body)
+	written, _ := io.Copy(w, response.Body)
+	if written > 256*1024 {
+		slog.Info("media proxy", "file", item.filename, "status", response.StatusCode,
+			"bytes", written, "upstream", upstreamHost, "slowest_hop", slowestHop,
+			"slowest_ms", slowestHopMs, "first_byte", firstByte, "total", time.Since(started))
+	}
 }
 
 func mimeForFile(fileName string) string {

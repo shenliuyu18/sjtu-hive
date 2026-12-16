@@ -13,7 +13,7 @@ export interface CanvasItem {
   parentId: string | null;
   courseId: number;
   name: string;
-  kind: 'folder' | 'module' | 'file' | 'assignment' | 'page' | 'discussion' | 'link';
+  kind: 'folder' | 'module' | 'file' | 'assignment' | 'quiz' | 'page' | 'discussion' | 'link';
   sourceId: string | null;
   dueAt?: string | null;
   position?: number;

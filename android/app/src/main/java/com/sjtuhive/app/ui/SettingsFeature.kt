@@ -60,6 +60,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -120,8 +121,14 @@ fun SettingsScreen(
     onFontScaleChange: (Float) -> Unit,
     servicesEnabled: Boolean,
     onServicesEnabledChange: (Boolean) -> Unit,
+    onSubpageChange: (Boolean) -> Unit = {},
 ) {
     var section by remember { mutableStateOf(SettingsSection.None) }
+    LaunchedEffect(section) {
+        // 「外观与底栏」里调整不透明度/模糊时需要看到底栏实时变化，
+        // 这一页保留主底栏；其余子页仍全屏阅读。
+        onSubpageChange(section != SettingsSection.None && section != SettingsSection.Appearance)
+    }
     var confirmLogout by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val notificationPermission = rememberLauncherForActivityResult(
@@ -150,7 +157,7 @@ fun SettingsScreen(
         Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(start = 20.dp, end = 20.dp, bottom = 120.dp),
+            .padding(start = 20.dp, end = 20.dp, bottom = HiveTabBottomInset),
     ) {
         when (section) {
             SettingsSection.None -> {
@@ -346,7 +353,7 @@ fun SettingsScreen(
                         valueText = "$blurAlpha%",
                         value = blurAlpha / 100f,
                         onValueChange = { onBlurAlphaChange((it * 100).roundToInt()) },
-                        valueRange = 0.10f..0.90f,
+                        valueRange = 0.35f..1f,
                     )
                     SettingInfoRow("玻璃折射需要 Android 13+；更低版本自动退为半透明纯色。")
                 }

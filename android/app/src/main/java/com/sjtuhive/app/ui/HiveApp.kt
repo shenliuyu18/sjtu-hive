@@ -15,10 +15,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Assignment
@@ -80,8 +82,12 @@ import com.sjtuhive.app.data.HiveThemePrefs
 import com.sjtuhive.app.data.HiveTestFeatures
 import com.sjtuhive.app.data.TodoReminders
 import com.sjtuhive.app.data.UpdateApi
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.shadow.Shadow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import io.legado.app.domain.model.settings.AppUiConfiguration
@@ -107,6 +113,9 @@ private val allTabs = listOf(
     HiveTab(HiveTabId.CloudPan, "云盘", Icons.Outlined.Cloud),
     HiveTab(HiveTabId.Settings, "设置", Icons.Outlined.Settings),
 )
+
+/** 页签内容末尾留白：让最后一项能滚到悬浮底栏上方，而不是整页被垫高。 */
+internal val HiveTabBottomInset = 120.dp
 
 @Composable
 fun HiveApp() {
@@ -243,54 +252,73 @@ private val TeachingLogin = LoginTarget(
     autoClickSelector = "#authJwglxtLoginURL",
 )
 
-/** 停靠式底栏：贴底、不透明，替代悬浮玻璃胶囊（设置里可切换）。 */
+/** 停靠式底栏：贴底铺满。与悬浮胶囊共用一套玻璃底色、模糊与不透明度，避免两种模式观感不一致。 */
 @Composable
 private fun HiveDockedBar(
     tabs: List<HiveTab>,
     selectedId: HiveTabId,
     onSelect: (HiveTabId) -> Unit,
+    backdrop: Backdrop,
+    isBlurEnabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = modifier.fillMaxWidth(),
+    val theme = LocalAppUiConfiguration.current.theme
+    val dark = LocalIsDark.current
+    // 与悬浮底栏同一映射：滑块越小越透，但下限 0.55，避免各界面随背后内容明暗大幅漂移。
+    val surfaceAlpha = if (isBlurEnabled) {
+        0.55f + (theme.bottomBarBlurAlpha / 100f) * 0.45f
+    } else {
+        1f
+    }
+    val containerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = surfaceAlpha)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            // 与悬浮底栏同一套玻璃绘制：模糊只在 Android 13+ 生效，以下退化为接近实心的底色。
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { RectangleShape },
+                effects = {
+                    if (isBlurEnabled) {
+                        blur(theme.bottomBarBlurRadius.toFloat().dp.toPx())
+                    }
+                },
+                shadow = {
+                    Shadow.Default.copy(color = Color.Black.copy(alpha = if (dark) 0.2f else 0.1f))
+                },
+                onDrawSurface = { drawRect(containerColor) },
+            ),
     ) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .height(64.dp),
-        ) {
-            tabs.forEach { tab ->
-                val isSelected = tab.id == selectedId
-                Column(
-                    Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable { onSelect(tab.id) },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Icon(
-                        imageVector = tab.icon,
-                        contentDescription = tab.label,
-                        tint = if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Text(
-                        tab.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
+        tabs.forEach { tab ->
+            val isSelected = tab.id == selectedId
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .clickable { onSelect(tab.id) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Icon(
+                    imageVector = tab.icon,
+                    contentDescription = tab.label,
+                    tint = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.size(22.dp),
+                )
+                Text(
+                    tab.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
             }
         }
     }
@@ -394,6 +422,7 @@ private fun HiveShell(
     var showMessages by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
     var servicesFullscreen by remember { mutableStateOf(false) }
+    var settingsSubpage by remember { mutableStateOf(false) }
     // 应用内深链：从链接（水源帖子/Canvas 课程等）跳进来时携带的初始目标
     var linkTopicId by remember { mutableStateOf<Long?>(null) }
     var linkUsername by remember { mutableStateOf<String?>(null) }
@@ -476,17 +505,22 @@ private fun HiveShell(
     }
     DisposableEffect(sessionView) {
         CampusSession.attach(sessionView)
+        // attach 之后再触发一次续期：冷启动时上面那次 refreshAll 可能因 WebView 未就绪而提前返回。
+        sessionScope.launch { CampusSession.refreshAll(context) }
         onDispose {
             CampusSession.detach(sessionView)
             sessionView.destroy()
         }
     }
 
+    // 底栏是浮层，不压缩内容区。各页签在滚动内容末尾留出 HiveTabBottomInset 的空白，
+    // 让最后一项能滚到浮层上方；这样内容可以铺到屏幕底部，也不会出现整页被垫高的问题。
     Box(
         Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()),
+            .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding())
+            .navigationBarsPadding(),
     ) {
         // layerBackdrop 让底栏采样真实内容，从而做出内容模糊（而不是只模糊背景色）。
         Box(
@@ -575,6 +609,7 @@ private fun HiveShell(
                             HiveTestFeatures.setServicesEnabled(context, enabled)
                             servicesEnabled = enabled
                         },
+                        onSubpageChange = { settingsSubpage = it },
                     )
                 }
             }
@@ -707,6 +742,7 @@ private fun HiveShell(
         }
         if (loginTarget == null && !showShuiyuan && !showCanvas && !showEmail && !showClassroom &&
             !showCourseCommunity && !showShare && !showMessages && !showNotifications &&
+            !showTodo && !showExam && !showSearch && !settingsSubpage &&
             !servicesFullscreen &&
             PreviewHost.request == null
         ) if (bottomBarDocked) {
@@ -714,6 +750,8 @@ private fun HiveShell(
                 tabs = tabs,
                 selectedId = selectedId,
                 onSelect = { selectedId = it },
+                backdrop = backdrop,
+                isBlurEnabled = Build.VERSION.SDK_INT >= 33,
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         } else key(tabs) { FloatingBottomBar(

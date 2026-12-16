@@ -150,6 +150,7 @@ internal object HiveUiCache {
         put("examDate", item.examDate)
         put("timeText", item.timeText)
         put("startAt", item.startAt?.toString() ?: "")
+        put("endAt", item.endAt?.toString() ?: "")
         put("campus", item.campus)
         put("location", item.location)
         put("seat", item.seat)
@@ -165,6 +166,12 @@ internal object HiveUiCache {
         startAt = item.optString("startAt").takeIf { it.isNotEmpty() }?.let {
             runCatching { LocalDateTime.parse(it) }.getOrNull()
         },
+        // 旧缓存没有 endAt：用它推导，避免升级后历史考试全部“复活”。
+        endAt = item.optString("endAt").takeIf { it.isNotEmpty() }?.let {
+            runCatching { LocalDateTime.parse(it) }.getOrNull()
+        } ?: item.optString("startAt").takeIf { it.isNotEmpty() }?.let {
+            runCatching { LocalDateTime.parse(it) }.getOrNull()
+        }?.toLocalDate()?.atTime(23, 59),
         campus = item.optString("campus"),
         location = item.optString("location"),
         seat = item.optString("seat"),

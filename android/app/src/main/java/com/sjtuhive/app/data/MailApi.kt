@@ -176,7 +176,10 @@ class MailApi(private val context: Context) {
             withFolder(account, folderName) { folder ->
                 val message = folder.getMessage(index) ?: error("邮件不存在")
                 val safe = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "attachment.bin" }
-                val target = java.io.File(java.io.File(context.cacheDir, "preview"), safe)
+                // 不同邮件可能有同名附件，缓存名带上「文件夹+序号」避免互相覆盖。
+                val key = Integer.toHexString("$folderName|$index|$safe".hashCode()) + "-" + safe
+                val target = java.io.File(java.io.File(context.cacheDir, "preview"), key)
+                if (target.exists() && target.length() > 0) return@withFolder target
                 if (!writeAttachment(message, fileName, target)) error("附件读取失败")
                 target
             }
@@ -355,6 +358,18 @@ class MailApi(private val context: Context) {
     }
 
     private fun writeAttachment(part: Part, name: String, target: java.io.File): Boolean {
+        // 先写临时文件再改名，避免中断留下半个文件被下次当成完整缓存复用。
+        val temp = java.io.File(target.parentFile, target.name + ".part")
+        if (writeAttachmentTo(part, name, temp)) {
+            target.delete()
+            if (temp.renameTo(target)) return true
+            temp.delete()
+        }
+        temp.delete()
+        return false
+    }
+
+    private fun writeAttachmentTo(part: Part, name: String, target: java.io.File): Boolean {
         if (runCatching { part.fileName }.getOrNull() == name) {
             val input = runCatching { part.inputStream }.getOrNull() ?: return false
             target.parentFile?.mkdirs()
@@ -366,7 +381,7 @@ class MailApi(private val context: Context) {
         if (part.isMimeType("multipart/*")) {
             val multipart = runCatching { part.content as? Multipart }.getOrNull() ?: return false
             for (child in 0 until multipart.count) {
-                if (writeAttachment(multipart.getBodyPart(child), name, target)) return true
+                if (writeAttachmentTo(multipart.getBodyPart(child), name, target)) return true
             }
         }
         return false

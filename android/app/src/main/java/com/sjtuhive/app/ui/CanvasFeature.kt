@@ -450,6 +450,7 @@ fun CanvasScreen(
                                                                         PreviewRequest(
                                                                             title = file.name,
                                                                             fileName = file.name,
+                                                                            expectedSize = file.size,
                                                                             load = { api.download(file, context.cacheDir) },
                                                                             download = {
                                                                                 val saved = api.download(file, context.cacheDir)
@@ -642,6 +643,7 @@ fun CanvasScreen(
                                                 PreviewRequest(
                                                     title = file.name,
                                                     fileName = file.name,
+                                                    expectedSize = file.size,
                                                     load = { api.download(file, context.cacheDir) },
                                                     download = {
                                                         val saved = api.download(file, context.cacheDir)

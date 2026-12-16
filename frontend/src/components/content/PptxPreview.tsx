@@ -3,6 +3,7 @@ import { init } from 'pptx-preview';
 import { useEffect, useRef, useState } from 'react';
 import { Spinner } from '@/components/ui/Misc';
 import { findSlideVideos, type SlideVideo } from './pptxVideo';
+import { fetchDocumentBytes } from '@/lib/doc-cache';
 
 const BASE_WIDTH = 1120;
 
@@ -107,9 +108,7 @@ export function PptxPreview({ url, zoom = 1 }: { url: string; zoom?: number }) {
       try {
         let buffer = bufferRef.current?.url === url ? bufferRef.current.data : null;
         if (!buffer) {
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) throw new Error(`读取演示文稿失败（HTTP ${response.status}）`);
-          buffer = await response.arrayBuffer();
+          buffer = await fetchDocumentBytes(url, controller.signal);
           bufferRef.current = { url, data: buffer };
         }
         if (!alive || !hostRef.current) return;

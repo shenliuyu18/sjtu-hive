@@ -14,15 +14,16 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { call } from '@/lib/bridge';
+import { createLatest } from '@/lib/latest';
 import type { CloudPanFile, CloudPanList, CloudPanState, DocumentContent } from '@/lib/models';
 import { formatBytes, formatDate } from '@/lib/format';
 import { cn } from '@/lib/cn';
 import { Button } from '@/components/ui/Button';
 import { Badge, Card, EmptyState, PageHeader, Spinner } from '@/components/ui/Misc';
-import { PreviewPane } from '@/components/content/PreviewPane';
+import { PreviewPane, prefetchPreview } from '@/components/content/PreviewPane';
 import { TransferPanel, useCloudTransfers } from '@/components/CloudPanTransfers';
 import { CreateShareDialog, SharesDialog, type ShareTarget } from '@/components/CloudPanShares';
 import { RecycleBinDialog } from '@/components/CloudPanRecycle';
@@ -49,6 +50,7 @@ export function CloudPanPage() {
   const [sharesVersion, setSharesVersion] = useState(0);
   const [recycleOpen, setRecycleOpen] = useState(false);
   const { items: transfers, refresh: refreshTransfers } = useCloudTransfers();
+  const previewLatest = useRef(createLatest());
 
   const activeTransfers = transfers.filter((item) => item.status === 'running' || item.status === 'queued').length;
 
@@ -66,6 +68,13 @@ export function CloudPanPage() {
     try {
       const value = await call<CloudPanList>('cloudPan.list', target, '');
       setListing(value);
+      // 有文档类文件就先把预览组件拉下来，点开时不必再等分包。
+      const formats = new Set(
+        value.files
+          .filter((file) => !file.directory)
+          .map((file) => file.name.split('.').pop()?.toLowerCase() ?? ''),
+      );
+      formats.forEach((ext) => prefetchPreview(ext));
       setPath(target);
       setListError('');
     } catch (cause) {
@@ -130,16 +139,22 @@ export function CloudPanPage() {
   };
 
   const preview = async (file: CloudPanFile) => {
+    // 连续点多个文件时，只让最后一次预览的结果落到界面上；
+    // 旧请求仍在后端跑完，但不再覆盖新文件、也不会让加载态互相打架。
+    const latest = previewLatest.current.begin();
     setPreviewFile(file);
     setPreviewLoading(true);
     setPreviewError(null);
+    setDoc(null);
     try {
-      setDoc(await call<DocumentContent>('cloudPan.preview', file.path, ''));
+      const value = await call<DocumentContent>('cloudPan.preview', file.path, '');
+      if (latest.isCurrent()) setDoc(value);
     } catch (cause) {
-      setDoc(null);
-      setPreviewError(cause instanceof Error ? cause.message : '预览失败');
+      if (latest.isCurrent()) {
+        setPreviewError(cause instanceof Error ? cause.message : '预览失败');
+      }
     } finally {
-      setPreviewLoading(false);
+      if (latest.isCurrent()) setPreviewLoading(false);
     }
   };
 

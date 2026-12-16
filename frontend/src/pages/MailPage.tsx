@@ -26,6 +26,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { call, on } from '@/lib/bridge';
+import { createLatest } from '@/lib/latest';
 import type {
   DocumentContent,
   MailDraft,
@@ -193,6 +194,7 @@ export function MailPage() {
   const [previewDoc, setPreviewDoc] = useState<DocumentContent | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewPart, setPreviewPart] = useState<string | null>(null);
+  const previewLatest = useRef(createLatest());
 
   const refreshBase = useCallback(async () => {
     const [stateResult, folderResult, draftResult, trashResult] = await Promise.allSettled([
@@ -585,15 +587,21 @@ export function MailPage() {
 
   const previewAttachment = async (part: string) => {
     if (!detail) return;
+    const latest = previewLatest.current.begin();
     setPreviewPart(part);
     setPreviewLoading(true);
     try {
-      setPreviewDoc(await call<DocumentContent>('mail.previewAttachment', detail.id, part));
+      const doc = await call<DocumentContent>('mail.previewAttachment', detail.id, part);
+      if (latest.isCurrent()) setPreviewDoc(doc);
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : '附件预览失败');
+      if (latest.isCurrent()) {
+        toast.error(cause instanceof Error ? cause.message : '附件预览失败');
+      }
     } finally {
-      setPreviewLoading(false);
-      setPreviewPart(null);
+      if (latest.isCurrent()) {
+        setPreviewLoading(false);
+        setPreviewPart(null);
+      }
     }
   };
 

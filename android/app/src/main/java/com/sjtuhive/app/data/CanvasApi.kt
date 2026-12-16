@@ -186,8 +186,12 @@ class CanvasApi(private val context: Context) {
         if (token().isEmpty()) ensureSession()
         val name = file.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "canvas-file" }
         val directory = File(cacheDir, "canvas-preview").apply { mkdirs() }
-        val target = File(directory, name)
-        if (target.exists() && target.length() > 0) return@withContext target
+        // 缓存名带上文件 ID：不同课程常有同名文件，按纯文件名会互相覆盖并导致反复重下。
+        val target = File(directory, "${file.id}-$name")
+        // 大小一致才复用，避免上次中断留下的半截文件被当成完整缓存。
+        if (target.exists() && target.length() > 0 && (file.size <= 0 || target.length() == file.size)) {
+            return@withContext target
+        }
         val token = token()
         val builder = Request.Builder().url(file.url)
         if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
@@ -195,8 +199,12 @@ class CanvasApi(private val context: Context) {
         httpClient.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) error("下载失败：HTTP ${response.code}")
             val body = response.body ?: error("下载失败：响应为空")
-            val temp = File(directory, "$name.part")
+            val temp = File(directory, "${file.id}-$name.part")
             temp.outputStream().use { output -> body.byteStream().use { it.copyTo(output) } }
+            if (file.size > 0 && temp.length() != file.size) {
+                temp.delete()
+                error("下载不完整（${temp.length() / 1024}KB / ${file.size / 1024}KB），请重试")
+            }
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
                 temp.delete()

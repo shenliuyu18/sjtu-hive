@@ -1,6 +1,7 @@
 import { renderAsync } from 'docx-preview';
 import { useEffect, useRef, useState } from 'react';
 import { Spinner } from '@/components/ui/Misc';
+import { fetchDocumentBytes } from '@/lib/doc-cache';
 
 export function DocxPreview({ url, zoom = 1 }: { url: string; zoom?: number }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -11,11 +12,7 @@ export function DocxPreview({ url, zoom = 1 }: { url: string; zoom?: number }) {
     let alive = true;
     setLoading(true);
     setError(null);
-    void fetch(url)
-      .then((response) => {
-        if (!response.ok) throw new Error(`读取文档失败（HTTP ${response.status}）`);
-        return response.arrayBuffer();
-      })
+    void fetchDocumentBytes(url)
       .then((buffer) => {
         if (!alive || !ref.current) return;
         ref.current.innerHTML = '';

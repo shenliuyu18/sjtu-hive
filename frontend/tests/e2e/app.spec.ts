@@ -103,3 +103,33 @@ test('侧栏折叠与恢复', async ({ page }) => {
   const restored = await sidebar.boundingBox();
   expect(restored!.width).toBeGreaterThan(collapsed!.width);
 });
+
+test('窗口四边抓取带会向原生层发出 resize 消息', async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as unknown as { __resizeMessages: string[] }).__resizeMessages = [];
+    (window as unknown as { WailsInvoke: (m: string) => void }).WailsInvoke = (message: string) => {
+      (window as unknown as { __resizeMessages: string[] }).__resizeMessages.push(message);
+    };
+  });
+  await page.goto('/');
+  await expect(page.locator('aside')).toBeVisible();
+
+  const viewport = page.viewportSize()!;
+  const edges: { x: number; y: number; expect: string }[] = [
+    { x: 2, y: viewport.height / 2, expect: 'resize:w-resize' },
+    { x: viewport.width - 2, y: viewport.height / 2, expect: 'resize:e-resize' },
+    { x: viewport.width / 2, y: 2, expect: 'resize:n-resize' },
+    { x: viewport.width / 2, y: viewport.height - 2, expect: 'resize:s-resize' },
+  ];
+  for (const edge of edges) {
+    await page.mouse.move(edge.x, edge.y);
+    await page.mouse.down();
+    await page.mouse.up();
+  }
+  const messages = await page.evaluate(
+    () => (window as unknown as { __resizeMessages: string[] }).__resizeMessages,
+  );
+  for (const edge of edges) {
+    expect(messages).toContain(edge.expect);
+  }
+});

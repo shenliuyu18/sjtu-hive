@@ -38,9 +38,10 @@ object HiveThemePrefs {
             .edit().putInt(KEY_BLUR_RADIUS, value).apply()
     }
 
-    /** 底栏玻璃底色不透明度（0–100）。 */
+    /** 底栏玻璃底色不透明度（0–100）。默认偏实，避免内容透上来显得脏。 */
     fun blurAlpha(context: Context): Int =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_BLUR_ALPHA, 38)
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_BLUR_ALPHA, 68)
+            .coerceIn(35, 100)
 
     fun setBlurAlpha(context: Context, value: Int) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

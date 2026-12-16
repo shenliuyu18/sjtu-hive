@@ -1,6 +1,7 @@
 import { mountMsDoc, parseMsDocToHtml } from '@file-viewer/doc';
 import { useEffect, useRef, useState } from 'react';
 import { Spinner } from '@/components/ui/Misc';
+import { fetchDocumentBytes } from '@/lib/doc-cache';
 
 export function LegacyDocPreview({ url, zoom = 1 }: { url: string; zoom?: number }) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -14,9 +15,7 @@ export function LegacyDocPreview({ url, zoom = 1 }: { url: string; zoom?: number
     setError(null);
     void (async () => {
       try {
-        const response = await fetch(url, { signal: controller.signal });
-        if (!response.ok) throw new Error(`读取 Word 文档失败（HTTP ${response.status}）`);
-        const buffer = await response.arrayBuffer();
+        const buffer = await fetchDocumentBytes(url, controller.signal);
         const rendered = await parseMsDocToHtml(buffer);
         if (!alive || !hostRef.current) return;
         hostRef.current.innerHTML = '';

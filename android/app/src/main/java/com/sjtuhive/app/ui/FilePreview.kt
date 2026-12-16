@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.media.MediaPlayer
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -478,7 +479,21 @@ private fun FilePreviewScreen(request: PreviewRequest) {
             ) {
                 when {
                     loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator()
+                            // 大文件要整份下载完才能本地渲染，给一句说明，避免看起来卡死。
+                            val size = request.expectedSize
+                            Text(
+                                if (size > 0) {
+                                    "正在加载 ${(size / 1024 / 1024).coerceAtLeast(1)} MB 文件…"
+                                } else {
+                                    "正在加载…"
+                                },
+                                modifier = Modifier.padding(top = 12.dp),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                     error != null -> Column(
                         Modifier.fillMaxSize().padding(24.dp),
@@ -497,14 +512,8 @@ private fun FilePreviewScreen(request: PreviewRequest) {
                         PreviewKind.PDF -> PdfPreview(file!!, zoom, horizontalScroll)
                         PreviewKind.IMAGE -> ZoomableImage(file!!)
                         PreviewKind.TEXT -> TextPreview(file!!, zoom)
-                        PreviewKind.MARKDOWN -> RichHtmlPreview(
-                            html = markdownToHtml(rememberText(file!!)),
-                            isDark = isDarkTheme,
-                        )
-                        PreviewKind.HTML -> RichHtmlPreview(
-                            html = rememberText(file!!),
-                            isDark = isDarkTheme,
-                        )
+                        PreviewKind.MARKDOWN -> HtmlDocumentPreview(file!!, markdown = true, isDark = isDarkTheme)
+                        PreviewKind.HTML -> HtmlDocumentPreview(file!!, markdown = false, isDark = isDarkTheme)
                         PreviewKind.AUDIO -> AudioPreview(file!!, request.title)
                         PreviewKind.VIDEO -> VideoPreview(file!!)
                         PreviewKind.DOCX, PreviewKind.XLSX -> OfficePreview(file!!, request.fileName, zoom)
@@ -621,32 +630,62 @@ private fun Modifier.pinchToZoom(
 
 @Composable
 private fun ZoomableImage(file: File) {
-    val bitmap = remember(file) { android.graphics.BitmapFactory.decodeFile(file.absolutePath) }
+    // 大图解码放到后台线程，避免打开预览时主线程卡住一帧以上。
+    val decoded = remember(file) { mutableStateOf<Bitmap?>(null) }
+    var decoding by remember(file) { mutableStateOf(true) }
+    LaunchedEffect(file) {
+        decoding = true
+        decoded.value = withContext(Dispatchers.IO) {
+            runCatching { decodePreviewBitmap(file) }.getOrNull()
+        }
+        decoding = false
+    }
+    val bitmap = decoded.value
     if (bitmap == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text("图片无法解码") }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (decoding) CircularProgressIndicator() else Text("图片无法解码")
+        }
         return
     }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+
+    fun clampOffset(value: Offset, currentScale: Float): Offset {
+        if (currentScale <= 1f || viewport.width <= 0 || viewport.height <= 0) return Offset.Zero
+        val imageRatio = bitmap.width.toFloat() / bitmap.height.coerceAtLeast(1)
+        val viewRatio = viewport.width.toFloat() / viewport.height.coerceAtLeast(1)
+        val baseW: Float
+        val baseH: Float
+        if (imageRatio > viewRatio) {
+            baseW = viewport.width.toFloat()
+            baseH = baseW / imageRatio
+        } else {
+            baseH = viewport.height.toFloat()
+            baseW = baseH * imageRatio
+        }
+        val maxX = ((baseW * currentScale - viewport.width) / 2f).coerceAtLeast(0f)
+        val maxY = ((baseH * currentScale - viewport.height) / 2f).coerceAtLeast(0f)
+        return Offset(value.x.coerceIn(-maxX, maxX), value.y.coerceIn(-maxY, maxY))
+    }
+
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
             .onSizeChanged { viewport = it }
             .pointerInput(Unit) {
-                detectTransformGestures { _, pan, zoom, _ ->
+                detectTransformGestures { centroid, pan, zoom, _ ->
                     val next = (scale * zoom).coerceIn(1f, 6f)
-                    scale = next
                     if (next <= 1f) {
+                        scale = 1f
                         offset = Offset.Zero
                     } else {
-                        val maxX = viewport.width * (next - 1f) / 2f
-                        val maxY = viewport.height * (next - 1f) / 2f
-                        offset = Offset(
-                            (offset.x + pan.x).coerceIn(-maxX, maxX),
-                            (offset.y + pan.y).coerceIn(-maxY, maxY),
-                        )
+                        // 以双指中心为锚：锚点下的像素在缩放前后保持不动。
+                        val ratio = next / scale
+                        val anchored = centroid - (centroid - offset) * ratio
+                        offset = clampOffset(anchored + pan, next)
+                        scale = next
                     }
                 }
             }
@@ -678,34 +717,28 @@ private fun ZoomableImage(file: File) {
 
 @Composable
 private fun PdfPreview(file: File, zoom: Float, horizontal: ScrollState) {
-    var pageCount by remember(file) { mutableIntStateOf(-1) }
-    var truncated by remember(file) { mutableStateOf(false) }
+    var session by remember(file) { mutableStateOf<PdfSession?>(null) }
     var error by remember(file) { mutableStateOf<String?>(null) }
     val density = LocalDensity.current
 
     LaunchedEffect(file) {
         error = null
-        val result = withContext(Dispatchers.IO) {
-            runCatching {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                    PdfRenderer(descriptor).use { renderer ->
-                        renderer.pageCount to false
-                    }
-                }
-            }
+        val opened = withContext(Dispatchers.IO) {
+            runCatching { PdfSession(file) }.getOrElse { null }
         }
-        result.onSuccess {
-            pageCount = it.first
-            truncated = false
-        }.onFailure { error = it.message ?: "PDF 渲染失败" }
+        if (opened == null) error = "PDF 渲染失败" else session = opened
+    }
+    DisposableEffect(file) {
+        onDispose { session?.close() }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        val current = session
         when {
             error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(error ?: "", color = MaterialTheme.colorScheme.error)
             }
-            pageCount < 0 -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            current == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator()
                     Text("正在渲染 PDF…", modifier = Modifier.padding(top = 12.dp))
@@ -717,17 +750,8 @@ private fun PdfPreview(file: File, zoom: Float, horizontal: ScrollState) {
                 val targetWidth = with(density) { pageWidth.toPx() }.toInt().coerceIn(480, 2200)
                 Box(Modifier.fillMaxSize().horizontalScroll(horizontal)) {
                     LazyColumn(Modifier.width(pageWidth).fillMaxHeight()) {
-                        items(pageCount) { index ->
-                            PdfPage(file = file, index = index, targetWidth = targetWidth)
-                        }
-                        if (truncated) {
-                            item {
-                                Text(
-                                    "仅显示前 60 页。",
-                                    modifier = Modifier.padding(16.dp),
-                                    style = MaterialTheme.typography.labelSmall,
-                                )
-                            }
+                        items(current.pageCount) { index ->
+                            PdfPage(session = current, index = index, targetWidth = targetWidth)
                         }
                     }
                 }
@@ -737,31 +761,21 @@ private fun PdfPreview(file: File, zoom: Float, horizontal: ScrollState) {
 }
 
 @Composable
-private fun PdfPage(file: File, index: Int, targetWidth: Int) {
-    var rendered by remember(file, index) { mutableStateOf<RenderedPdfPage?>(null) }
-    LaunchedEffect(file, index, targetWidth) {
+private fun PdfPage(session: PdfSession, index: Int, targetWidth: Int) {
+    var rendered by remember(session, index) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(session, index, targetWidth) {
         if (rendered != null) delay(80)
         rendered = withContext(Dispatchers.IO) {
-            runCatching {
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                    PdfRenderer(descriptor).use { renderer ->
-                        renderer.openPage(index).use { page ->
-                            val ratio = page.height.toFloat() / page.width.toFloat()
-                            val height = (targetWidth * ratio).toInt().coerceAtLeast(1)
-                            val bitmap = Bitmap.createBitmap(targetWidth, height, Bitmap.Config.ARGB_8888)
-                            bitmap.eraseColor(AndroidColor.WHITE)
-                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                            RenderedPdfPage(bitmap, ratio)
-                        }
-                    }
-                }
-            }.getOrNull()
+            session.render(index, targetWidth)?.also {
+                // 顺手预热下一页，滚动时不必再等一次首次渲染。
+                session.render(index + 1, targetWidth)
+            }
         }
     }
     val page = rendered
     if (page != null) {
         Image(
-            bitmap = page.bitmap.asImageBitmap(),
+            bitmap = page.asImageBitmap(),
             contentDescription = "第 ${index + 1} 页",
             modifier = Modifier
                 .fillMaxWidth()
@@ -779,22 +793,100 @@ private fun PdfPage(file: File, index: Int, targetWidth: Int) {
     }
 }
 
-private data class RenderedPdfPage(val bitmap: Bitmap, val ratio: Float)
+/**
+ * 整份 PDF 共用一个 PdfRenderer。此前每页都重新 open 一次文件，
+ * 翻页和多页缩放都要重复付解析成本；这里改为复用并缓存已渲染页。
+ */
+private class PdfSession(file: File) : AutoCloseable {
+    private val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    private val renderer = PdfRenderer(descriptor)
+    private val lock = Any()
+    private val cache = object : LinkedHashMap<Long, Bitmap>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Bitmap>?): Boolean =
+            size > 8
+    }
+    val pageCount: Int = renderer.pageCount
+
+    fun render(index: Int, targetWidth: Int): Bitmap? = synchronized(lock) {
+        if (index !in 0 until pageCount) return null
+        val key = (index.toLong() shl 32) or targetWidth.toLong()
+        cache[key]?.let { return it }
+        runCatching {
+            renderer.openPage(index).use { page ->
+                val ratio = page.height.toFloat() / page.width.toFloat()
+                val height = (targetWidth * ratio).toInt().coerceAtLeast(1)
+                val bitmap = Bitmap.createBitmap(targetWidth, height, Bitmap.Config.ARGB_8888)
+                bitmap.eraseColor(AndroidColor.WHITE)
+                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                cache[key] = bitmap
+                bitmap
+            }
+        }.getOrNull()
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            cache.clear()
+            runCatching { renderer.close() }
+            runCatching { descriptor.close() }
+        }
+    }
+}
+
+/**
+ * 解码预览图片：最长边超过 2048px 时按采样率缩小，避免超大图占满内存；
+ * Android 9+ 走 ImageDecoder，顺带按 EXIF 方向自动转正。
+ */
+private fun decodePreviewBitmap(file: File): Bitmap? {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    if (longest <= 0) return null
+    var sample = 1
+    while (longest / sample > 2048) sample *= 2
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        return runCatching {
+            val source = android.graphics.ImageDecoder.createSource(file)
+            android.graphics.ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+                decoder.setTargetSampleSize(sample)
+                decoder.allocator = android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+        }.getOrNull()
+    }
+    val options = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    return android.graphics.BitmapFactory.decodeFile(file.absolutePath, options)
+}
 
 @Composable
 private fun PptxSlidesPreview(file: File, zoom: Float, horizontal: ScrollState) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val document = remember(file, context) { runCatching { PptxDocument(file, context.cacheDir) }.getOrNull() }
+    // 解析 zip / 版式要读不少 XML，放到 IO 线程，避免打开时卡住首帧。
+    var document by remember(file) { mutableStateOf<PptxDocument?>(null) }
+    var parseFailed by remember(file) { mutableStateOf(false) }
+    LaunchedEffect(file) {
+        val parsed = withContext(Dispatchers.IO) {
+            runCatching { PptxDocument(file, context.cacheDir) }.getOrNull()
+        }
+        if (parsed == null) parseFailed = true else document = parsed
+    }
     var playing by remember { mutableStateOf<File?>(null) }
     var preparing by remember { mutableStateOf(false) }
-    DisposableEffect(document) {
+    DisposableEffect(file) {
         onDispose { document?.close() }
     }
     BackHandler(enabled = playing != null) { playing = null }
-    if (document == null) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("幻灯片解析失败", color = MaterialTheme.colorScheme.error)
+    val doc = document
+    if (doc == null) {
+        Box(Modifier.fillMaxSize().background(Color(0xFF111317)), contentAlignment = Alignment.Center) {
+            if (parseFailed) {
+                Text("幻灯片解析失败", color = MaterialTheme.colorScheme.error)
+            } else {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = Color.White)
+                    Text("正在解析幻灯片…", color = Color.White, modifier = Modifier.padding(top = 12.dp))
+                }
+            }
         }
         return
     }
@@ -806,18 +898,18 @@ private fun PptxSlidesPreview(file: File, zoom: Float, horizontal: ScrollState) 
             val targetWidth = with(density) { pageWidth.toPx() }.toInt().coerceIn(480, 2200)
             Box(Modifier.fillMaxSize().horizontalScroll(horizontal)) {
                 LazyColumn(Modifier.width(pageWidth).fillMaxHeight()) {
-                    items(document.slideCount) { index ->
+                    items(doc.slideCount) { index ->
                         PptxSlidePage(
-                            document = document,
+                            document = doc,
                             index = index,
                             targetWidth = targetWidth,
-                            videoPart = document.videoOf(index),
+                            videoPart = doc.videoOf(index),
                             onPlay = { part ->
                                 if (!preparing) {
                                     preparing = true
                                     scope.launch {
                                         val video = downloadWithRetry {
-                                            runCatching { document.videoFile(part) }.getOrNull()
+                                            runCatching { doc.videoFile(part) }.getOrNull()
                                         }
                                         if (video != null) playing = video
                                         preparing = false
@@ -1049,23 +1141,66 @@ private fun escapeHtml(value: String): String = value
 
 @Composable
 private fun TextPreview(file: File, zoom: Float) {
-    val text = remember(file) { rememberText(file) }
+    val content = rememberAsyncText(file)
     val base = MaterialTheme.typography.bodySmall
-    SelectionContainer {
-        Text(
-            text,
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            style = base.copy(
-                fontSize = (base.fontSize.value * zoom).sp,
-                lineHeight = (base.lineHeight.value * zoom).sp,
-            ),
-            fontFamily = FontFamily.Monospace,
-        )
+    when {
+        content == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        else -> SelectionContainer {
+            Text(
+                content,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                style = base.copy(
+                    fontSize = (base.fontSize.value * zoom).sp,
+                    lineHeight = (base.lineHeight.value * zoom).sp,
+                ),
+                fontFamily = FontFamily.Monospace,
+            )
+        }
     }
 }
+
+/** Markdown / HTML：读盘与转换在后台线程完成，切回页面时直接命中缓存。 */
+@Composable
+private fun HtmlDocumentPreview(file: File, markdown: Boolean, isDark: Boolean) {
+    val html = rememberAsyncDocument(file, markdown)
+    if (html == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+        return
+    }
+    RichHtmlPreview(html = html, isDark = isDark)
+}
+
+@Composable
+private fun rememberAsyncText(file: File): String? {
+    var text by remember(file) { mutableStateOf<String?>(null) }
+    LaunchedEffect(file) {
+        text = withContext(Dispatchers.IO) { rememberText(file) }
+    }
+    return text
+}
+
+@Composable
+private fun rememberAsyncDocument(file: File, markdown: Boolean): String? {
+    var html by remember(file, markdown) { mutableStateOf(previewDocumentCache[file.absolutePath + "|" + markdown]) }
+    LaunchedEffect(file, markdown) {
+        if (html != null) return@LaunchedEffect
+        val built = withContext(Dispatchers.IO) {
+            val raw = rememberText(file)
+            if (markdown) markdownToHtml(raw) else raw
+        }
+        previewDocumentCache[file.absolutePath + "|" + markdown] = built
+        html = built
+    }
+    return html
+}
+
+// 文档转换结果按「路径 + 是否 Markdown」缓存，避免切页/旋转后重复解析。
+private val previewDocumentCache = ConcurrentHashMap<String, String>()
 
 private fun rememberText(file: File): String {
     if (file.length() > 4L * 1024 * 1024) return "文件过大，暂不预览文本。"

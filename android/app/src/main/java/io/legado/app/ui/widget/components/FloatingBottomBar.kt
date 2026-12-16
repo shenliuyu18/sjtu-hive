@@ -69,7 +69,6 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
-import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
@@ -149,16 +148,18 @@ fun FloatingBottomBar(
     } else {
         LegadoTheme.colorScheme.primary
     }
-    val containerColor = if (hasCustomColors && customColors.secondary != 0) {
-        Color(customColors.secondary).copy(
-            alpha = if (isBlurEnabled) themeSettings.bottomBarBlurAlpha / 100f else 1f
-        )
-    } else if (isBlurEnabled) {
-        LegadoTheme.colorScheme.surfaceContainer.copy(
-            alpha = themeSettings.bottomBarBlurAlpha / 100f
-        )
+    // 底栏自身颜色的不透明度。滑块语义保留（越小越透），但下限抬到 0.55：
+    // 玻璃的观感主要取决于背后内容，若完全按滑块 alpha 直透，背后是亮卡片时整条发亮、
+    // 背后是空页时整条发黑，同一设置在各界面看起来差别很大。抬高下限后由底栏自身颜色主导。
+    val surfaceAlpha = if (isBlurEnabled) {
+        0.55f + (themeSettings.bottomBarBlurAlpha / 100f) * 0.45f
     } else {
-        LegadoTheme.colorScheme.surfaceContainer
+        1f
+    }
+    val containerColor = if (hasCustomColors && customColors.secondary != 0) {
+        Color(customColors.secondary).copy(alpha = surfaceAlpha)
+    } else {
+        LegadoTheme.colorScheme.surfaceContainer.copy(alpha = surfaceAlpha)
     }
 
     val tabsBackdrop = rememberLayerBackdrop()
@@ -295,7 +296,6 @@ fun FloatingBottomBar(
                     shape = { ContinuousCapsule },
                     effects = {
                         if (isBlurEnabled) {
-                            vibrancy()
                             blur(themeSettings.bottomBarBlurRadius.toFloat().dp.toPx())
                             lens(
                                 themeSettings.bottomBarLensRadius.dp.toPx(),
@@ -384,7 +384,6 @@ fun FloatingBottomBar(
                         effects = {
                             if (isBlurEnabled) {
                                 val progress = dampedDragAnimation.pressProgress
-                                vibrancy()
                                 blur(themeSettings.bottomBarBlurRadius.toFloat().dp.toPx())
                                 lens(
                                     themeSettings.bottomBarLensRadius.dp.toPx() * progress,

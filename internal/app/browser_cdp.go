@@ -99,7 +99,7 @@ type edgeTarget struct {
 }
 
 func freePort() (int, error) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := listenLocal()
 	if err != nil {
 		return 0, err
 	}

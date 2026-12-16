@@ -117,11 +117,16 @@ class CloudPanApi(private val context: Context) {
         url
     }
 
-    /** 下载到缓存目录，供内置预览使用。 */
+    /** 下载到缓存目录，供内置预览使用；同尺寸的缓存文件直接复用，重复预览不再重新下载。 */
     suspend fun downloadToCache(path: String, name: String, expectedSize: Long = -1): java.io.File = withContext(Dispatchers.IO) {
-        val url = fileUrl(path, download = true)
         val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "preview.bin" }
-        val target = java.io.File(java.io.File(context.cacheDir, "preview"), safe)
+        // 不同目录下可能存在同名文件，文件名带上路径散列避免互相覆盖。
+        val key = Integer.toHexString(("$path|$safe").hashCode()) + "-" + safe
+        val target = java.io.File(java.io.File(context.cacheDir, "preview"), key)
+        if (target.exists() && target.length() > 0 && (expectedSize <= 0 || target.length() == expectedSize)) {
+            return@withContext target
+        }
+        val url = fileUrl(path, download = true)
         HiveHttp.download(context, url, target, expectedSize = expectedSize)
     }
 

@@ -54,11 +54,21 @@ import com.sjtuhive.app.data.LocalScheduleEvent
 import com.sjtuhive.app.data.LocalScheduleStore
 import com.sjtuhive.app.data.SchoolCalendarApi
 import com.sjtuhive.app.data.SchoolEvent
+import kotlinx.coroutines.async
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
+
+/** 只保留尚未结束的考试：有结束时刻用结束时刻，仅有日期的以当天 23:59 为止。 */
+private fun List<ExamItem>.filterUpcoming(): List<ExamItem> {
+    val now = LocalDateTime.now()
+    return filter { exam ->
+        val cutoff = exam.endAt ?: exam.startAt?.toLocalDate()?.atTime(23, 59)
+        cutoff == null || cutoff.isAfter(now)
+    }
+}
 
 private val weekdayLabels = listOf("一", "二", "三", "四", "五", "六", "日")
 private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
@@ -102,7 +112,7 @@ fun ScheduleScreen(
         val cache = HiveUiCache.schedule
         if (reload == 0 && cache != null && HiveUiCache.fresh(cache.at)) {
             events = cache.events
-            exams = cache.exams
+            exams = cache.exams.filterUpcoming()
             examError = cache.examError
             return@LaunchedEffect
         }
@@ -115,21 +125,29 @@ fun ScheduleScreen(
         )
         suspend fun loadExams() = ExamApi(context).upcoming()
 
-        var eventsResult = runCatching { loadEvents() }
-        if (eventsResult.isFailure) {
-            // 日历会话过期时先静默续期再重试一次。
-            CampusSession.refresh(context, "calendar.sjtu.edu.cn")
-            eventsResult = runCatching { loadEvents() }
+        // 日历与考试互不依赖，并发读取；哪一路失败只影响自己那一块。
+        val eventsDeferred = async {
+            var result = runCatching { loadEvents() }
+            if (result.isFailure) {
+                // 日历会话过期时先静默续期再重试一次。
+                CampusSession.refresh(context, "calendar.sjtu.edu.cn")
+                result = runCatching { loadEvents() }
+            }
+            result
         }
-        eventsResult.onSuccess { events = it }
+        val examDeferred = async {
+            var result = runCatching { loadExams() }
+            if (result.isFailure) {
+                CampusSession.refresh(context, "i.sjtu.edu.cn")
+                result = runCatching { loadExams() }
+            }
+            result
+        }
+        eventsDeferred.await()
+            .onSuccess { events = it }
             .onFailure { error = it.message ?: "读取失败" }
-
-        var examResult = runCatching { loadExams() }
-        if (examResult.isFailure) {
-            CampusSession.refresh(context, "i.sjtu.edu.cn")
-            examResult = runCatching { loadExams() }
-        }
-        examResult.onSuccess { exams = it }
+        examDeferred.await()
+            .onSuccess { exams = it.filterUpcoming() }
             .onFailure { examError = it.message ?: "考试信息读取失败" }
         if (error == null) {
             HiveUiCache.schedule = HiveUiCache.Schedule(
@@ -230,7 +248,7 @@ fun ScheduleScreen(
 
         val dayEvents = allEvents.filter { it.covers(selectedDay) }.sortedBy { it.startAt }
         LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = 120.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = HiveTabBottomInset),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {

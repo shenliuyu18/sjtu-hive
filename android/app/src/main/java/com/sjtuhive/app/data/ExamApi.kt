@@ -13,6 +13,7 @@ data class ExamItem(
     val examDate: String,
     val timeText: String,
     val startAt: LocalDateTime?,
+    val endAt: LocalDateTime?,
     val campus: String,
     val location: String,
     val seat: String,
@@ -30,7 +31,7 @@ data class ExamItem(
 class ExamApi(private val context: Context) {
 
     suspend fun upcoming(): List<ExamItem> = withContext(Dispatchers.IO) {
-        try {
+        val page = try {
             queryExams()
         } catch (error: Exception) {
             val message = error.message.orEmpty()
@@ -38,6 +39,13 @@ class ExamApi(private val context: Context) {
             // 教学网旧 JSESSIONID 失效时不会自动跳 SSO，清掉后重新走一次。
             HiveSession.removeHost(context, "i.sjtu.edu.cn")
             queryExams()
+        }
+        // 接口返回整学期考试，已经考完的不再展示：有结束时刻按结束时刻，
+        // 只有日期（无具体时段）的考试以当天 23:59 为止。
+        val now = LocalDateTime.now()
+        page.filter { exam ->
+            val cutoff = exam.endAt ?: exam.startAt?.toLocalDate()?.atTime(23, 59)
+            cutoff == null || cutoff.isAfter(now)
         }
     }
 
@@ -77,13 +85,14 @@ class ExamApi(private val context: Context) {
             val raw = items.optJSONObject(index) ?: return@mapNotNull null
             val course = raw.text("kcmc")
             if (course.isEmpty()) return@mapNotNull null
-            val (date, timeText, startAt) = parseExamTime(raw.text("kssj"))
+            val time = parseExamTime(raw.text("kssj"))
             ExamItem(
                 courseName = course,
                 examName = raw.text("ksmc"),
-                examDate = date,
-                timeText = timeText,
-                startAt = startAt,
+                examDate = time.date,
+                timeText = time.timeText,
+                startAt = time.startAt,
+                endAt = time.endAt,
                 campus = raw.text("cdxqmc"),
                 location = raw.text("cdmc").ifBlank { raw.text("cdbh") },
                 seat = raw.text("zwh"),
@@ -116,7 +125,7 @@ class ExamApi(private val context: Context) {
         return tokens
     }
 
-    private fun parseExamTime(value: String): Triple<String, String, LocalDateTime?> {
+    private fun parseExamTime(value: String): ExamTime {
         val trimmed = value.trim()
         TIME_PATTERN.find(trimmed)?.let { match ->
             val groups = match.groupValues
@@ -131,15 +140,23 @@ class ExamApi(private val context: Context) {
             } else {
                 trimmed
             }
-            return Triple(groups[1], timeText, start)
+            return ExamTime(groups[1], timeText, start, end)
         }
         DATE_ONLY.find(trimmed)?.let { match ->
             val groups = match.groupValues
             val date = "%s-%02d-%02d".format(groups[1], groups[2].toInt(), groups[3].toInt())
-            return Triple(date, trimmed, LocalDate.parse(date).atStartOfDay())
+            val start = runCatching { LocalDate.parse(date).atStartOfDay() }.getOrNull()
+            return ExamTime(date, trimmed, start, null)
         }
-        return Triple("", trimmed, null)
+        return ExamTime("", trimmed, null, null)
     }
+
+    private data class ExamTime(
+        val date: String,
+        val timeText: String,
+        val startAt: LocalDateTime?,
+        val endAt: LocalDateTime?,
+    )
 
     private fun unescape(value: String): String = value
         .replace("&quot;", "\"")

@@ -275,7 +275,7 @@ fun CloudPanScreen(
         }
 
         LazyColumn(
-            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 120.dp),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 8.dp, bottom = HiveTabBottomInset),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (error != null) {

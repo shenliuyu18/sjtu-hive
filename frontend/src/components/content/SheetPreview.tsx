@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import { useEffect, useMemo, useState } from 'react';
 import { Spinner } from '@/components/ui/Misc';
 import { cn } from '@/lib/cn';
+import { fetchDocumentBytes } from '@/lib/doc-cache';
 
 export function SheetPreview({ url, zoom = 1 }: { url: string; zoom?: number }) {
   const [workbook, setWorkbook] = useState<XLSX.WorkBook | null>(null);
@@ -13,11 +14,7 @@ export function SheetPreview({ url, zoom = 1 }: { url: string; zoom?: number }) 
     let alive = true;
     setLoading(true);
     setError(null);
-    void fetch(url)
-      .then((response) => {
-        if (!response.ok) throw new Error(`读取表格失败（HTTP ${response.status}）`);
-        return response.arrayBuffer();
-      })
+    void fetchDocumentBytes(url)
       .then((buffer) => {
         if (!alive) return;
         const next = XLSX.read(new Uint8Array(buffer), { type: 'array' });
