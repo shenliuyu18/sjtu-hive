@@ -12,6 +12,9 @@ import java.io.File
 /** Canvas 未开放该课程内容（403/404），不等于登录失效。 */
 class CanvasAccessException(message: String) : Exception(message)
 
+/** 下载时落到登录页或收到 HTML，需要续期 Canvas 会话后重试。 */
+private class CanvasDownloadAuthException(message: String) : Exception(message)
+
 data class CanvasCourse(
     val id: Long,
     val name: String,
@@ -188,16 +191,45 @@ class CanvasApi(private val context: Context) {
         val directory = File(cacheDir, "canvas-preview").apply { mkdirs() }
         // 缓存名带上文件 ID：不同课程常有同名文件，按纯文件名会互相覆盖并导致反复重下。
         val target = File(directory, "${file.id}-$name")
-        // 大小一致才复用，避免上次中断留下的半截文件被当成完整缓存。
-        if (target.exists() && target.length() > 0 && (file.size <= 0 || target.length() == file.size)) {
+        // 大小一致才复用，避免上次中断留下的半截文件被当成完整缓存；
+        // 旧版本可能把登录页 HTML 当成文件写进缓存，这里一并识别并清掉重下。
+        if (target.exists() && target.length() > 0 &&
+            (file.size <= 0 || target.length() == file.size) && looksLikeFile(target, name)
+        ) {
             return@withContext target
         }
+        target.delete()
+        // 批量导出中途会话过期时先静默续期再重试当前文件，避免后半段全部掉登录。
+        for (attempt in 0..1) {
+            try {
+                return@withContext downloadOnce(file, name, directory, target)
+            } catch (error: CanvasDownloadAuthException) {
+                if (attempt > 0 || token().isNotEmpty()) {
+                    throw CampusAuthException("Canvas 登录已失效，请重新登录后再试")
+                }
+                sessionReady = false
+                runCatching { CampusSession.refresh(context, "oc.sjtu.edu.cn") }
+                ensureSession()
+            }
+        }
+        throw CampusAuthException("Canvas 登录已失效，请重新登录后再试")
+    }
+
+    private suspend fun downloadOnce(file: CanvasFile, name: String, directory: File, target: File): File {
         val token = token()
         val builder = Request.Builder().url(file.url)
         if (token.isNotEmpty()) builder.header("Authorization", "Bearer $token")
         val httpClient = if (token.isEmpty()) HiveHttp.client(context) else downloadClient
         httpClient.newCall(builder.build()).execute().use { response ->
+            if (response.code == 401 || response.code == 403) {
+                throw CanvasDownloadAuthException("Canvas 登录已失效，请重新登录后再试")
+            }
             if (!response.isSuccessful) error("下载失败：HTTP ${response.code}")
+            val finalUrl = response.request.url.toString()
+            if (looksLikeLoginUrl(finalUrl)) {
+                throw CanvasDownloadAuthException("Canvas 登录已失效，请重新登录后再试")
+            }
+            val contentType = response.header("Content-Type")?.lowercase().orEmpty()
             val body = response.body ?: error("下载失败：响应为空")
             val temp = File(directory, "${file.id}-$name.part")
             temp.outputStream().use { output -> body.byteStream().use { it.copyTo(output) } }
@@ -205,12 +237,67 @@ class CanvasApi(private val context: Context) {
                 temp.delete()
                 error("下载不完整（${temp.length() / 1024}KB / ${file.size / 1024}KB），请重试")
             }
+            if (contentType.startsWith("text/html")) {
+                temp.delete()
+                throw CanvasDownloadAuthException("Canvas 返回了网页而不是文件，登录可能已失效，请重新登录后再试")
+            }
+            if (contentType.startsWith("application/json") && !name.endsWith(".json", true)) {
+                temp.delete()
+                error("Canvas 返回了网页而不是文件，请稍后重试")
+            }
+            if (!looksLikeFile(temp, name)) {
+                val html = looksLikeHtml(temp)
+                temp.delete()
+                if (html) {
+                    throw CanvasDownloadAuthException("Canvas 返回了网页而不是文件，登录可能已失效，请重新登录后再试")
+                }
+                error("下载到的文件已损坏，请稍后重试")
+            }
             if (!temp.renameTo(target)) {
                 temp.copyTo(target, overwrite = true)
                 temp.delete()
             }
         }
-        target
+        return target
+    }
+
+    private fun looksLikeHtml(file: File): Boolean {
+        val head = ByteArray(32)
+        val read = try {
+            file.inputStream().use { it.read(head) }
+        } catch (_: Exception) {
+            return false
+        }
+        if (read <= 0) return false
+        val text = String(head, 0, read, Charsets.ISO_8859_1).trimStart().lowercase()
+        return text.startsWith("<!doctype") || text.startsWith("<html")
+    }
+
+    private fun looksLikeLoginUrl(url: String): Boolean {
+        val path = url.substringAfter("://", url).substringAfter('/', "").substringBefore('?').lowercase()
+        return path == "login" || path.startsWith("login/") || path.contains("jaccount") || path.contains("/saml")
+    }
+
+    /** 校验文件头，防止登录页 HTML 被当成 PDF/Office 文档缓存。 */
+    private fun looksLikeFile(file: File, name: String): Boolean {
+        val head = ByteArray(16)
+        val read = try {
+            file.inputStream().use { it.read(head) }
+        } catch (_: Exception) {
+            return false
+        }
+        if (read <= 0) return false
+        val text = String(head, 0, read, Charsets.ISO_8859_1).trimStart().lowercase()
+        if (text.startsWith("<!doctype") || text.startsWith("<html")) return false
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "pdf" -> read >= 5 && String(head, 0, 5, Charsets.ISO_8859_1) == "%PDF-"
+            "docx", "xlsx", "pptx", "zip" -> read >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()
+            "jpg", "jpeg" -> read >= 2 && head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()
+            "png" -> read >= 4 && head[0] == 0x89.toByte() && head[1] == 'P'.code.toByte() &&
+                head[2] == 'N'.code.toByte() && head[3] == 'G'.code.toByte()
+            else -> true
+        }
     }
 
     suspend fun assignments(courseId: Long): List<CanvasAssignment> = withContext(Dispatchers.IO) {

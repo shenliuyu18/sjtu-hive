@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -22,6 +23,8 @@ import (
 )
 
 var ErrCanvasAuth = errors.New("Canvas 登录已失效，请在设置中重新登录 jAccount 或更新 Canvas Token")
+
+var errCanvasBadContent = errors.New("Canvas 返回了网页而不是文件，登录可能已失效，请重新登录后再试")
 
 type CanvasCourse struct {
 	ID       int64   `json:"id"`
@@ -169,6 +172,15 @@ func (c *Canvas) clearCampusClient() {
 	c.campusMu.Lock()
 	c.campusCli = nil
 	c.campusMu.Unlock()
+}
+
+// invalidateCanvasClient 作废当前缓存的 Canvas 客户端，下次 client() 会重新走 SSO。
+func (c *Canvas) invalidateCanvasClient(client *canvasClient) {
+	if client != nil && client.onAuthFail != nil {
+		client.authOnce.Do(client.onAuthFail)
+		return
+	}
+	c.clearCampusClient()
 }
 
 func (c *Canvas) newCampusClient() (*canvasClient, error) {
@@ -1308,11 +1320,36 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 	}
 	target := c.cachePath(item.CourseID, fileID, name)
 	if info, err := os.Stat(target); err == nil && info.Size() > 0 {
-		return target, nil
+		if validCacheFile(target, name) {
+			return target, nil
+		}
+		// 以前会把 Canvas 登录页 HTML 当成 PDF 落盘，坏缓存直接清掉重下。
+		_ = os.Remove(target)
 	}
+	// 批量导出一份课件可能持续很久，中途 Canvas 会话过期时静默重建一次 SSO 并重试当前文件，
+	// 否则旧会话一直留在缓存里，后续每个文件都会直接报“登录已失效”。
+	for attempt := 0; attempt < 2; attempt++ {
+		pathValue, err := c.downloadItemOnce(ctx, item, target, name)
+		if err == nil {
+			return pathValue, nil
+		}
+		authExpired := errors.Is(err, ErrCanvasAuth) || errors.Is(err, errCanvasBadContent)
+		if attempt > 0 || !authExpired || c.campus == nil || !c.campus.Connected() {
+			return "", err
+		}
+		c.clearCampusClient()
+		slog.Info("canvas download session expired, renewing sso", "file", name)
+		if _, clientErr := c.client(); clientErr != nil {
+			return "", ErrCanvasAuth
+		}
+	}
+	return "", ErrCanvasAuth
+}
+
+func (c *Canvas) downloadItemOnce(ctx context.Context, item CanvasItem, target, name string) (string, error) {
 	rawURL, _ := item.Data["url"].(string)
 	if rawURL == "" {
-		file, err := c.fetchFile(ctx, item.CourseID, fileID)
+		file, err := c.fetchFile(ctx, item.CourseID, itemFileID(item))
 		if err != nil {
 			return "", err
 		}
@@ -1344,11 +1381,17 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 	}
 	var body io.ReadCloser
 	var expected int64
+	contentType := ""
 	if response.StatusCode >= 300 && response.StatusCode < 400 {
 		location := response.Header.Get("Location")
 		_ = response.Body.Close()
 		if location == "" {
 			return "", errors.New("Canvas 没有返回下载地址")
+		}
+		resolved, _ := request.URL.Parse(location)
+		if resolved != nil && isCanvasLoginURL(resolved) {
+			c.invalidateCanvasClient(canvasClient)
+			return "", ErrCanvasAuth
 		}
 		plain := &http.Client{Timeout: 5 * time.Minute}
 		second, err := plain.Get(location)
@@ -1361,12 +1404,15 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 		}
 		body = second.Body
 		expected = second.ContentLength
+		contentType = second.Header.Get("Content-Type")
 	} else if response.StatusCode == http.StatusOK {
 		body = response.Body
 		expected = response.ContentLength
+		contentType = response.Header.Get("Content-Type")
 	} else {
 		_ = response.Body.Close()
 		if response.StatusCode == http.StatusUnauthorized {
+			c.invalidateCanvasClient(canvasClient)
 			return "", ErrCanvasAuth
 		}
 		return "", fmt.Errorf("下载失败：HTTP %d", response.StatusCode)
@@ -1391,6 +1437,12 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 	if expected > 0 && written != expected {
 		return "", fmt.Errorf("下载不完整（%d/%d 字节），请重试", written, expected)
 	}
+	if err := verifyDownloadedFile(tempName, name, contentType); err != nil {
+		if errors.Is(err, errCanvasBadContent) {
+			c.invalidateCanvasClient(canvasClient)
+		}
+		return "", err
+	}
 	if err := os.Rename(tempName, target); err != nil {
 		return "", err
 	}
@@ -1398,6 +1450,76 @@ func (c *Canvas) downloadItem(ctx context.Context, item CanvasItem) (string, err
 		ON CONFLICT(source_id) DO UPDATE SET path = excluded.path, size = excluded.size, cached_at = excluded.cached_at`,
 		item.ID, target, written, Now())
 	return target, nil
+}
+
+// isCanvasLoginURL 判断下载重定向是否落到了登录页——Canvas 会话失效时
+// 下载接口会 302 到 /login，登录页本身是 200 的 HTML，不拦住就会当成文件缓存。
+func isCanvasLoginURL(target *url.URL) bool {
+	if target == nil {
+		return false
+	}
+	pathValue := strings.ToLower(strings.TrimSuffix(target.Path, "/"))
+	return pathValue == "/login" || pathValue == "/login/openid_connect" ||
+		strings.HasPrefix(pathValue, "/login/") || strings.Contains(pathValue, "/saml") ||
+		strings.Contains(pathValue, "jaccount")
+}
+
+func verifyDownloadedFile(filePath, name, contentType string) error {
+	head := make([]byte, 512)
+	file, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	n, _ := file.Read(head)
+	_ = file.Close()
+	head = head[:n]
+	lowerType := strings.ToLower(strings.TrimSpace(contentType))
+	if strings.HasPrefix(lowerType, "text/html") || strings.HasPrefix(strings.TrimSpace(strings.ToLower(string(head))), "<!doctype html") ||
+		strings.HasPrefix(strings.TrimSpace(strings.ToLower(string(head))), "<html") {
+		return errCanvasBadContent
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	want := binaryExtensions[ext]
+	if want == "application/pdf" && !bytes.HasPrefix(head, []byte("%PDF-")) {
+		return errors.New("下载到的内容不是有效的 PDF，请稍后重试")
+	}
+	if strings.HasPrefix(want, "application/vnd.openxmlformats-officedocument") || want == "application/zip" {
+		if !bytes.HasPrefix(head, []byte("PK")) {
+			return errors.New("下载到的文件已损坏，请稍后重试")
+		}
+	}
+	if want == "image/jpeg" && !bytes.HasPrefix(head, []byte{0xFF, 0xD8}) {
+		return errors.New("下载到的图片已损坏，请稍后重试")
+	}
+	if want == "image/png" && !bytes.HasPrefix(head, []byte{0x89, 'P', 'N', 'G'}) {
+		return errors.New("下载到的图片已损坏，请稍后重试")
+	}
+	return nil
+}
+
+func validCacheFile(filePath, name string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(name)), ".")
+	head := make([]byte, 16)
+	file, err := os.Open(filePath)
+	if err != nil {
+		return false
+	}
+	n, _ := file.Read(head)
+	_ = file.Close()
+	head = head[:n]
+	if ext == "pdf" {
+		return bytes.HasPrefix(head, []byte("%PDF-"))
+	}
+	if ext == "docx" || ext == "xlsx" || ext == "pptx" || ext == "zip" {
+		return bytes.HasPrefix(head, []byte("PK"))
+	}
+	if ext == "jpg" || ext == "jpeg" {
+		return bytes.HasPrefix(head, []byte{0xFF, 0xD8})
+	}
+	if ext == "png" {
+		return bytes.HasPrefix(head, []byte{0x89, 'P', 'N', 'G'})
+	}
+	return true
 }
 
 type rawCanvasFileDetail struct {
@@ -1562,10 +1684,15 @@ func (c *Canvas) previewFile(ctx context.Context, item CanvasItem, name, content
 		// 已缓存则直接用本地文件；未缓存则整份下载一次落盘后再本地预览。
 		cachePath := c.cachePath(item.CourseID, itemFileID(item), name)
 		if info, statErr := os.Stat(cachePath); statErr == nil && info.Size() > 0 {
-			return c.documentFromFile(cachePath, name, contentType, size, item.CourseID, itemFileID(item))
+			if validCacheFile(cachePath, name) {
+				return c.documentFromFile(cachePath, name, contentType, size, item.CourseID, itemFileID(item))
+			}
+			_ = os.Remove(cachePath)
 		}
 		if target, err := c.downloadItem(ctx, item); err == nil && target != "" {
 			return c.documentFromFile(target, name, contentType, size, item.CourseID, itemFileID(item))
+		} else if errors.Is(err, ErrCanvasAuth) || errors.Is(err, errCanvasBadContent) {
+			return DocumentContent{}, err
 		}
 		// 下载失败时退回流式代理，至少能让小文件或已软链的资源显示出来。
 		rawURL, _ := item.Data["url"].(string)
@@ -2041,6 +2168,12 @@ func (c *Canvas) ExportCourseFiles(ctx context.Context, courseIDs []int64, dir s
 		}
 		localPath, err := c.downloadItem(ctx, file.item)
 		if err != nil {
+			if errors.Is(err, ErrCanvasAuth) || errors.Is(err, errCanvasBadContent) {
+				if c.emit != nil {
+					c.emit("canvas.export.progress", map[string]any{"done": index, "total": len(files), "current": ""})
+				}
+				return nil, ErrCanvasAuth
+			}
 			failed = append(failed, file.courseName+"/"+file.item.Name+"："+err.Error())
 			continue
 		}

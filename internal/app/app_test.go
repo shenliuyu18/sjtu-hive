@@ -436,7 +436,7 @@ func TestCanvasEndToEnd(t *testing.T) {
 			http.Redirect(w, r, server.URL+"/s3/lecture.pdf", http.StatusFound)
 		case "/s3/lecture.pdf":
 			w.Header().Set("Content-Type", "application/pdf")
-			_, _ = w.Write([]byte("PDFDATA"))
+			_, _ = w.Write([]byte("%PDF-1.4\nPDFDATA"))
 		default:
 			http.NotFound(w, r)
 		}
@@ -479,7 +479,7 @@ func TestCanvasEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(filePath); err != nil || string(data) != "PDFDATA" {
+	if data, err := os.ReadFile(filePath); err != nil || string(data) != "%PDF-1.4\nPDFDATA" {
 		t.Fatalf("download: %v %q", err, data)
 	}
 	file, err := canvas.ReadSource(ctx, "c1:file:101")
@@ -573,6 +573,165 @@ func TestCanvasEndToEnd(t *testing.T) {
 	}
 	if result["exported"] != 1 {
 		t.Fatalf("export: %#v", result)
+	}
+}
+
+// Canvas 会话失效时下载会 302 到登录页，登录页是 200 的 HTML；
+// 旧逻辑会把它当 PDF 写进缓存，导致之后每次预览都报渲染失败。
+func TestCanvasDownloadRejectsLoginPage(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":1,"name":"测试课程","course_code":"TEST-01"}]`))
+		case "/api/v1/courses/1/folders", "/api/v1/courses/1/modules", "/api/v1/courses/1/assignments",
+			"/api/v1/courses/1/pages", "/api/v1/courses/1/discussion_topics", "/api/v1/courses/1/quizzes":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/v1/courses/1/files":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":101,"display_name":"lecture.pdf","filename":"lecture.pdf","content_type":"application/pdf","size":7,"folder_id":0,"url":"/files/101/download"}]`))
+		case "/files/101/download":
+			http.Redirect(w, r, server.URL+"/login", http.StatusFound)
+		case "/login":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>Please log in</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("SJTU_CANVAS_BASE", server.URL+"/api/v1")
+	dir := t.TempDir()
+	db, err := OpenStore(filepath.Join(dir, "canvas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets, err := NewSecretStore(filepath.Join(dir, "secrets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, err := NewMediaServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer media.Stop()
+	canvas := NewCanvas(db, Paths{CanvasDir: filepath.Join(dir, "cache")}, secrets, media, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := canvas.Configure(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canvas.SyncCourses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canvas.DownloadSource(ctx, "c1:file:101"); !errors.Is(err, ErrCanvasAuth) {
+		t.Fatalf("login redirect must not be cached as file, got %v", err)
+	}
+	cachePath := canvas.cachePath(1, 101, "lecture.pdf")
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("login page was cached as pdf: %v", err)
+	}
+	// 历史坏缓存（HTML 冒充 PDF）在预览和下载时都要被清掉重下。
+	if err := os.WriteFile(cachePath, []byte("<!DOCTYPE html><html>login</html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canvas.ReadSource(ctx, "c1:file:101"); !errors.Is(err, ErrCanvasAuth) {
+		t.Fatalf("preview must reject corrupt cache and re-download, got %v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("corrupt cache was not removed: %v", err)
+	}
+}
+
+// 批量导出到一半会碰到 Canvas 会话过期；无法静默续期时必须明确中止并报登录失效，
+// 而不是把后面的文件逐个记成失败。
+func TestCanvasExportStopsOnAuthFailure(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/courses":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":1,"name":"测试课程","course_code":"TEST-01","term":{"name":"2026-2027 Fall"}}]`))
+		case "/api/v1/courses/1/folders", "/api/v1/courses/1/modules", "/api/v1/courses/1/assignments",
+			"/api/v1/courses/1/pages", "/api/v1/courses/1/discussion_topics", "/api/v1/courses/1/quizzes":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/v1/courses/1/files":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":101,"display_name":"a.pdf","filename":"a.pdf","content_type":"application/pdf","size":14,"folder_id":0,"url":"/files/101/download"},{"id":102,"display_name":"b.pdf","filename":"b.pdf","content_type":"application/pdf","size":14,"folder_id":0,"url":"/files/102/download"}]`))
+		case "/files/101/download":
+			http.Redirect(w, r, server.URL+"/s3/a.pdf", http.StatusFound)
+		case "/s3/a.pdf":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.4\nPDFDATA"))
+		case "/files/102/download":
+			http.Redirect(w, r, server.URL+"/login", http.StatusFound)
+		case "/login":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<!DOCTYPE html><html><body>Please log in</body></html>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("SJTU_CANVAS_BASE", server.URL+"/api/v1")
+	dir := t.TempDir()
+	db, err := OpenStore(filepath.Join(dir, "canvas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	secrets, err := NewSecretStore(filepath.Join(dir, "secrets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, err := NewMediaServer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer media.Stop()
+	canvas := NewCanvas(db, Paths{CanvasDir: filepath.Join(dir, "cache")}, secrets, media, nil, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := canvas.Configure(ctx, "token"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := canvas.SyncCourses(ctx); err != nil {
+		t.Fatal(err)
+	}
+	result, err := canvas.ExportCourseFiles(ctx, []int64{1}, filepath.Join(dir, "export"))
+	if !errors.Is(err, ErrCanvasAuth) {
+		t.Fatalf("export must stop with auth error, got result=%v err=%v", result, err)
+	}
+}
+
+func TestVerifyDownloadedFileRejectsHTML(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name        string
+		content     string
+		contentType string
+		wantErr     bool
+	}{
+		{"good.pdf", "%PDF-1.4\n...", "application/pdf", false},
+		{"login.pdf", "<!DOCTYPE html><html>login</html>", "text/html; charset=utf-8", true},
+		{"login2.pdf", "<html><body>login</body></html>", "", true},
+		{"broken.pdf", "not a pdf at all", "application/pdf", true},
+		{"good.docx", "PK\x03\x04rest", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", false},
+		{"bad.docx", "<html>login</html>", "", true},
+	}
+	for index, tc := range cases {
+		path := filepath.Join(dir, strconv.Itoa(index)+"-"+tc.name)
+		if err := os.WriteFile(path, []byte(tc.content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := verifyDownloadedFile(path, tc.name, tc.contentType)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("%s: err=%v wantErr=%v", tc.name, err, tc.wantErr)
+		}
 	}
 }
 

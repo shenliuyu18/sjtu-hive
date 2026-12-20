@@ -48,6 +48,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.sjtuhive.app.data.CanvasAnnouncement
 import com.sjtuhive.app.data.CanvasApi
 import com.sjtuhive.app.data.CanvasAssignment
+import com.sjtuhive.app.data.CampusAuthException
 import com.sjtuhive.app.data.CanvasCourse
 import com.sjtuhive.app.data.CanvasDoc
 import com.sjtuhive.app.data.CanvasFile
@@ -787,11 +788,18 @@ private suspend fun exportAllFiles(
     files: List<com.sjtuhive.app.data.CanvasFile>,
 ): Int = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
     var count = 0
-    files.forEach { file ->
-        runCatching {
+    for (file in files) {
+        try {
             val cached = api.download(file, context.cacheDir)
             saveToDownloads(context, cached, file.name)
             count++
+        } catch (error: CampusAuthException) {
+            throw CampusAuthException(
+                if (count > 0) "已导出 $count 个文件后登录失效，请重新登录 jAccount 后再试"
+                else error.message ?: "Canvas 登录已失效，请重新登录后再试",
+            )
+        } catch (_: Exception) {
+            // 单个文件失败（如无权限）继续导出其余文件
         }
     }
     count
