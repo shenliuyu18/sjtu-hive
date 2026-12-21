@@ -11,7 +11,7 @@ import {
   Trash2,
   Wifi,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   addDays,
@@ -113,6 +113,8 @@ export function TimetablePage() {
   const [selectedDay, setSelectedDay] = useState(() => new Date());
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const loginBusyRef = useRef(false);
   const [tick, setTick] = useState(0);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [detailSchool, setDetailSchool] = useState<SchoolCalendarEvent | null>(null);
@@ -360,6 +362,9 @@ export function TimetablePage() {
   };
 
   const login = async () => {
+    if (loginBusyRef.current) return;
+    loginBusyRef.current = true;
+    setLoginBusy(true);
     try {
       const state = await toast
         .promise(call<SchoolCalendarState>('schoolCalendar.connect'), {
@@ -372,6 +377,9 @@ export function TimetablePage() {
       setTick((value) => value + 1);
     } catch {
       // toast already shown
+    } finally {
+      loginBusyRef.current = false;
+      setLoginBusy(false);
     }
   };
 
@@ -403,8 +411,8 @@ export function TimetablePage() {
                 <RefreshCw className={cn('size-4', syncing && 'animate-spin')} /> 同步日程
               </Button>
             ) : (
-              <Button variant="primary" onClick={() => void login()}>
-                <Wifi className="size-4" /> 登录教学网
+              <Button variant="primary" onClick={() => void login()} disabled={loginBusy}>
+                <Wifi className="size-4" /> {loginBusy ? '等待登录完成…' : '登录教学网'}
               </Button>
             )}
             <Button variant="primary" onClick={() => openCreate(selectedDay)}>
@@ -417,8 +425,8 @@ export function TimetablePage() {
       {calendarError && !calendarState?.connected ? (
         <div className="mx-6 mb-3 flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-[0.68rem] leading-relaxed text-warning">
           <span>{calendarError}</span>
-          <Button size="sm" variant="secondary" onClick={() => void login()}>
-            登录
+          <Button size="sm" variant="secondary" onClick={() => void login()} disabled={loginBusy}>
+            {loginBusy ? '等待登录…' : '登录'}
           </Button>
         </div>
       ) : null}

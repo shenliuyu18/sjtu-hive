@@ -81,6 +81,7 @@ type Exams struct {
 	emit     func(string, any)
 
 	mu      sync.RWMutex
+	syncMu  sync.Mutex
 	lastErr string
 }
 
@@ -193,7 +194,35 @@ func parseExamTime(value string) (string, string, string, string) {
 	return "", trimmed, "", ""
 }
 
+// validateExamPayload guards the destructive replace below: an absent or
+// empty items list (stale CSRF, half-logged-in session, upstream glitch)
+// must never wipe the exams already stored.
+func validateExamPayload(data []byte, existing int) ([]rawExamItem, error) {
+	var payload struct {
+		Items       []rawExamItem `json:"items"`
+		TotalResult *int          `json:"totalResult"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, errors.New("考试接口返回的数据无法识别，请稍后重试")
+	}
+	if payload.Items == nil {
+		return nil, errors.New("考试接口返回的数据无法识别，已保留原有考试安排")
+	}
+	valid := 0
+	for _, raw := range payload.Items {
+		if strings.TrimSpace(raw.KCMC) != "" {
+			valid++
+		}
+	}
+	if valid == 0 && (existing > 0 || (payload.TotalResult != nil && *payload.TotalResult > 0)) {
+		return nil, errors.New("考试接口返回空列表，已保留原有考试安排，请稍后重试")
+	}
+	return payload.Items, nil
+}
+
 func (e *Exams) Sync(ctx context.Context) (ExamState, error) {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
 	if !e.campus.Connected() {
 		e.mu.Lock()
 		e.lastErr = "尚未登录教学信息服务网"
@@ -202,56 +231,76 @@ func (e *Exams) Sync(ctx context.Context) (ExamState, error) {
 	}
 	semester := currentSemester(time.Now())
 	xnm, xqm := semesterParams(semester)
-	page, err := e.campus.Request(ctx, http.MethodGet, examPageURL, map[string]string{
-		"Referer": campusOrigin + "/student/index.html",
-	}, "")
-	if err != nil {
-		e.mu.Lock()
-		e.lastErr = err.Error()
-		e.mu.Unlock()
-		return e.State(), err
-	}
-	tokens := parseExamTokens(string(page))
-	values := url.Values{}
-	values.Set("xnm", xnm)
-	values.Set("xqm", xqm)
-	values.Set("ksmcdmb_id", "")
-	values.Set("kch", "")
-	values.Set("kc", "")
-	values.Set("ksrq", "")
-	values.Set("kkbm_id", "")
-	values.Set("csrftoken", tokens["csrftoken"])
-	values.Set("pkey", tokens["pkey"])
-	values.Set("sessionUserKey", tokens["sessionUserKey"])
-	values.Set("gnmkdmKey", tokens["gnmkdmKey"])
-	values.Set("localeKey", tokens["localeKey"])
-	values.Set("queryModel.currentPage", "1")
-	values.Set("queryModel.showCount", "100")
-	values.Set("_search", "false")
-	values.Set("nd", strconv.FormatInt(time.Now().UnixMilli(), 10))
-	values.Set("time", "1")
 
-	data, err := e.campus.Request(ctx, http.MethodPost, examQueryURL, map[string]string{
-		"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
-		"X-Requested-With": "XMLHttpRequest",
-		"Referer":          examPageURL,
-		"Origin":           campusOrigin,
-	}, values.Encode())
-	if err != nil {
-		e.mu.Lock()
-		e.lastErr = err.Error()
-		e.mu.Unlock()
-		return e.State(), err
-	}
-	var payload struct {
-		Items       []rawExamItem `json:"items"`
-		TotalResult int           `json:"totalResult"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		e.mu.Lock()
-		e.lastErr = "考试接口返回的数据无法识别"
-		e.mu.Unlock()
-		return e.State(), errors.New("考试接口返回的数据无法识别，请稍后重试")
+	// The query POST embeds page-bound CSRF tokens, so it must not go
+	// through Request's renew-and-replay: after a renewal the tokens are
+	// stale and the replay can return an empty list. Renew explicitly and
+	// rebuild page + tokens instead.
+	var items []rawExamItem
+	for attempt := 0; ; attempt++ {
+		page, err := e.campus.Request(ctx, http.MethodGet, examPageURL, map[string]string{
+			"Referer": campusOrigin + "/student/index.html",
+		}, "")
+		if err != nil {
+			e.mu.Lock()
+			e.lastErr = err.Error()
+			e.mu.Unlock()
+			return e.State(), err
+		}
+		tokens := parseExamTokens(string(page))
+		if tokens["csrftoken"] == "" {
+			e.mu.Lock()
+			e.lastErr = "考试页面没有返回校验令牌，已保留原有考试安排"
+			e.mu.Unlock()
+			return e.State(), errors.New("考试页面没有返回校验令牌，请稍后重试")
+		}
+		values := url.Values{}
+		values.Set("xnm", xnm)
+		values.Set("xqm", xqm)
+		values.Set("ksmcdmb_id", "")
+		values.Set("kch", "")
+		values.Set("kc", "")
+		values.Set("ksrq", "")
+		values.Set("kkbm_id", "")
+		values.Set("csrftoken", tokens["csrftoken"])
+		values.Set("pkey", tokens["pkey"])
+		values.Set("sessionUserKey", tokens["sessionUserKey"])
+		values.Set("gnmkdmKey", tokens["gnmkdmKey"])
+		values.Set("localeKey", tokens["localeKey"])
+		values.Set("queryModel.currentPage", "1")
+		values.Set("queryModel.showCount", "100")
+		values.Set("_search", "false")
+		values.Set("nd", strconv.FormatInt(time.Now().UnixMilli(), 10))
+		values.Set("time", "1")
+
+		data, err := e.campus.RequestNoRenew(ctx, http.MethodPost, examQueryURL, map[string]string{
+			"Content-Type":     "application/x-www-form-urlencoded; charset=UTF-8",
+			"X-Requested-With": "XMLHttpRequest",
+			"Referer":          examPageURL,
+			"Origin":           campusOrigin,
+		}, values.Encode())
+		if errors.Is(err, ErrCampusAuth) && attempt == 0 {
+			if renewErr := e.campus.RenewFor(ctx, examPageURL); renewErr == nil {
+				continue
+			}
+		}
+		if err != nil {
+			e.mu.Lock()
+			e.lastErr = err.Error()
+			e.mu.Unlock()
+			return e.State(), err
+		}
+		var existing int
+		_ = e.db.QueryRow(`SELECT COUNT(*) FROM exam_items WHERE semester = ?`, semester).Scan(&existing)
+		parsed, err := validateExamPayload(data, existing)
+		if err != nil {
+			e.mu.Lock()
+			e.lastErr = err.Error()
+			e.mu.Unlock()
+			return e.State(), err
+		}
+		items = parsed
+		break
 	}
 
 	syncedAt := Now()
@@ -264,7 +313,7 @@ func (e *Exams) Sync(ctx context.Context) (ExamState, error) {
 		return e.State(), err
 	}
 	upcoming := []ExamItem{}
-	for _, raw := range payload.Items {
+	for _, raw := range items {
 		name := strings.TrimSpace(raw.KCMC)
 		if name == "" {
 			continue

@@ -274,7 +274,11 @@ fun CanvasScreen(
                             toast(context, "请粘贴 Token")
                             return@Button
                         }
-                        api.saveToken(tokenInput)
+                        val saved = runCatching { api.saveToken(tokenInput) }
+                        if (saved.isFailure) {
+                            toast(context, saved.exceptionOrNull()?.message ?: "保存失败")
+                            return@Button
+                        }
                         configured = true
                         reload++
                     },
@@ -695,7 +699,11 @@ fun CanvasScreen(
             confirmButton = {
                 TextButton(onClick = {
                     if (value.isNotBlank()) {
-                        api.saveToken(value)
+                        val saved = runCatching { api.saveToken(value) }
+                        if (saved.isFailure) {
+                            toast(context, saved.exceptionOrNull()?.message ?: "保存失败")
+                            return@TextButton
+                        }
                         configured = true
                         course = null
                         section = "files"

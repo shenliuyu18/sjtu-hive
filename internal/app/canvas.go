@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -73,8 +74,12 @@ type Canvas struct {
 	tokenRead bool
 	campusMu  sync.Mutex
 	campusCli *canvasClient
-	syncMu    sync.Mutex
-	download  sync.Map
+	// buildMu singleflights campus SSO client construction and 401-driven
+	// rebuilds, so concurrent requests share one rebuilt session.
+	buildMu  sync.Mutex
+	seq      atomic.Uint64
+	syncMu   sync.Mutex
+	download sync.Map
 }
 
 func NewCanvas(db *sql.DB, paths Paths, secrets *SecretStore, media *MediaServer, campus *CampusSession, emit func(string, any)) *Canvas {
@@ -132,20 +137,55 @@ func (c *Canvas) Connected() bool {
 type canvasClient struct {
 	base   string
 	origin string
-	token  string
-	http   *http.Client
 
-	// onAuthFail 只会触发一次：同步现在并发发请求，多个 401 不应该反复重建会话。
-	onAuthFail func()
-	authOnce   sync.Once
+	// mu guards http/token/campusGen/seq so a 401-driven rebuild can swap
+	// the session underneath concurrent in-flight requests; each request
+	// snapshots them at start and retries once if they changed.
+	mu        sync.RWMutex
+	token     string
+	http      *http.Client
+	campusGen uint64
+	seq       uint64
+	owner     *Canvas
+}
+
+func (client *canvasClient) snapshot() (*http.Client, string, uint64) {
+	client.mu.RLock()
+	defer client.mu.RUnlock()
+	return client.http, client.token, client.seq
+}
+
+func (client *canvasClient) jar() http.CookieJar {
+	httpClient, _, _ := client.snapshot()
+	if httpClient == nil {
+		return nil
+	}
+	return httpClient.Jar
+}
+
+func (c *Canvas) cachedCampusClient() *canvasClient {
+	c.campusMu.Lock()
+	defer c.campusMu.Unlock()
+	if c.campusCli == nil {
+		return nil
+	}
+	// A campus identity change (logout / account switch / restore)
+	// invalidates the snapshot this client was built from.
+	if c.campus != nil && c.campusCli.campusGen != c.campus.Generation() {
+		c.campusCli = nil
+		return nil
+	}
+	return c.campusCli
 }
 
 func (c *Canvas) client() (*canvasClient, error) {
 	if c.campus != nil && c.campus.Connected() {
-		c.campusMu.Lock()
-		cached := c.campusCli
-		c.campusMu.Unlock()
-		if cached != nil {
+		if cached := c.cachedCampusClient(); cached != nil {
+			return cached, nil
+		}
+		c.buildMu.Lock()
+		if cached := c.cachedCampusClient(); cached != nil {
+			c.buildMu.Unlock()
 			return cached, nil
 		}
 		client, err := c.newCampusClient()
@@ -153,8 +193,14 @@ func (c *Canvas) client() (*canvasClient, error) {
 			c.campusMu.Lock()
 			c.campusCli = client
 			c.campusMu.Unlock()
+			c.buildMu.Unlock()
 			return client, nil
 		}
+		c.buildMu.Unlock()
+		if c.loadToken() == "" {
+			return nil, err
+		}
+		// Fall through to the manually configured token.
 	}
 	token := c.loadToken()
 	if token == "" {
@@ -176,15 +222,71 @@ func (c *Canvas) clearCampusClient() {
 
 // invalidateCanvasClient 作废当前缓存的 Canvas 客户端，下次 client() 会重新走 SSO。
 func (c *Canvas) invalidateCanvasClient(client *canvasClient) {
-	if client != nil && client.onAuthFail != nil {
-		client.authOnce.Do(client.onAuthFail)
-		return
+	c.campusMu.Lock()
+	if client == nil || c.campusCli == client {
+		c.campusCli = nil
 	}
-	c.clearCampusClient()
+	c.campusMu.Unlock()
+}
+
+// refreshAfterAuth rebuilds the campus SSO session after a 401 and swaps it
+// into the failing client, so the request can retry once. Concurrent 401s
+// singleflight on buildMu; callers whose session was already rebuilt by
+// someone else (newer seq) just retry. Token clients cannot refresh.
+func (client *canvasClient) refreshAfterAuth(staleSeq uint64) error {
+	owner := client.owner
+	if owner == nil || owner.campus == nil || !owner.campus.Connected() {
+		return ErrCanvasAuth
+	}
+	owner.buildMu.Lock()
+	defer owner.buildMu.Unlock()
+	client.mu.RLock()
+	currentSeq := client.seq
+	client.mu.RUnlock()
+	if currentSeq != staleSeq {
+		return nil
+	}
+	if cached := owner.cachedCampusClient(); cached != nil && cached != client {
+		_, _, cachedSeq := cached.snapshot()
+		if cachedSeq > staleSeq {
+			client.adopt(cached)
+			return nil
+		}
+	}
+	owner.clearCampusClient()
+	fresh, err := owner.newCampusClient()
+	if err != nil {
+		if owner.loadToken() != "" {
+			// Campus SSO is dead but a manual token exists; adopt it.
+			client.mu.Lock()
+			client.token = owner.loadToken()
+			client.http = &http.Client{Timeout: 60 * time.Second}
+			client.seq = owner.seq.Add(1)
+			client.mu.Unlock()
+			return nil
+		}
+		return err
+	}
+	owner.campusMu.Lock()
+	owner.campusCli = fresh
+	owner.campusMu.Unlock()
+	client.adopt(fresh)
+	return nil
+}
+
+func (client *canvasClient) adopt(fresh *canvasClient) {
+	httpClient, token, seq := fresh.snapshot()
+	client.mu.Lock()
+	client.http = httpClient
+	client.token = token
+	client.seq = seq
+	client.campusGen = fresh.campusGen
+	client.mu.Unlock()
 }
 
 func (c *Canvas) newCampusClient() (*canvasClient, error) {
 	started := time.Now()
+	campusGen := c.campus.Generation()
 	jaccount, _ := url.Parse("https://jaccount.sjtu.edu.cn/")
 	ocOrigin, _ := url.Parse(canvasOrigin() + "/")
 	jar, _ := cookiejar.New(nil)
@@ -218,7 +320,8 @@ func (c *Canvas) newCampusClient() (*canvasClient, error) {
 	if len(c.campus.Cookies(ocOrigin)) > 0 {
 		if status, elapsed := verifyCanvas(); status == http.StatusOK {
 			slog.Info("canvas session reused", "verify", elapsed, "total", time.Since(started))
-			return &canvasClient{base: canvasAPIBase(), origin: canvasOrigin(), http: httpClient, onAuthFail: c.clearCampusClient}, nil
+			return &canvasClient{base: canvasAPIBase(), origin: canvasOrigin(), http: httpClient,
+				owner: c, campusGen: campusGen, seq: c.seq.Add(1)}, nil
 		}
 	}
 
@@ -272,21 +375,28 @@ func (c *Canvas) newCampusClient() (*canvasClient, error) {
 	if status != http.StatusOK {
 		return nil, ErrCanvasAuth
 	}
+	if c.campus.Generation() != campusGen {
+		// Identity changed mid-SSO; do not cache the previous account.
+		return nil, ErrCanvasAuth
+	}
 	return &canvasClient{
-		base:       canvasAPIBase(),
-		origin:     canvasOrigin(),
-		http:       httpClient,
-		onAuthFail: c.clearCampusClient,
+		base:      canvasAPIBase(),
+		origin:    canvasOrigin(),
+		http:      httpClient,
+		owner:     c,
+		campusGen: campusGen,
+		seq:       c.seq.Add(1),
 	}, nil
 }
 
 func (client *canvasClient) applyAuth(request *http.Request) {
-	if client.token != "" {
-		request.Header.Set("Authorization", "Bearer "+client.token)
+	httpClient, token, _ := client.snapshot()
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 		return
 	}
-	if client.http.Jar != nil {
-		for _, cookie := range client.http.Jar.Cookies(request.URL) {
+	if httpClient != nil && httpClient.Jar != nil {
+		for _, cookie := range httpClient.Jar.Cookies(request.URL) {
 			request.AddCookie(cookie)
 		}
 	}
@@ -305,15 +415,16 @@ func (client *canvasClient) authProxyHeaders(rawURL string) http.Header {
 	headers := http.Header{}
 	headers.Set("User-Agent", "SJTU-Desktop/0.1")
 	headers.Set("X-Requested-With", "XMLHttpRequest")
-	if client.token != "" {
-		headers.Set("Authorization", "Bearer "+client.token)
+	httpClient, token, _ := client.snapshot()
+	if token != "" {
+		headers.Set("Authorization", "Bearer "+token)
 		return headers
 	}
-	if client.http.Jar != nil {
+	if httpClient != nil && httpClient.Jar != nil {
 		target, err := url.Parse(rawURL)
 		if err == nil {
 			parts := make([]string, 0)
-			for _, cookie := range client.http.Jar.Cookies(target) {
+			for _, cookie := range httpClient.Jar.Cookies(target) {
 				parts = append(parts, cookie.Name+"="+cookie.Value)
 			}
 			if len(parts) > 0 {
@@ -327,7 +438,10 @@ func (client *canvasClient) authProxyHeaders(rawURL string) http.Header {
 var ErrCanvasNotFound = errors.New("Canvas 资源不存在或无权限")
 
 func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
-	for attempt := 0; attempt < 2; attempt++ {
+	transientRetried := false
+	authRefreshed := false
+	for attempt := 0; attempt < 4; attempt++ {
+		httpClient, _, seq := client.snapshot()
 		request, err := http.NewRequest(http.MethodGet, rawURL, nil)
 		if err != nil {
 			return nil, nil, err
@@ -335,9 +449,10 @@ func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
 		request.Header.Set("Accept", "application/json")
 		canvasXHRHeaders(request)
 		client.applyAuth(request)
-		response, err := client.http.Do(request)
+		response, err := httpClient.Do(request)
 		if err != nil {
-			if attempt == 0 {
+			if !transientRetried {
+				transientRetried = true
 				time.Sleep(400 * time.Millisecond)
 				continue
 			}
@@ -347,8 +462,14 @@ func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
 		case response.StatusCode == http.StatusUnauthorized:
 			_ = response.Body.Close()
 			slog.Warn("canvas unauthorized", "url", rawURL)
-			if client.onAuthFail != nil {
-				client.authOnce.Do(client.onAuthFail)
+			// Campus-backed clients rebuild the SSO session once and
+			// retry, like the download path already did; token clients
+			// have nothing to refresh with.
+			if !authRefreshed {
+				authRefreshed = true
+				if refreshErr := client.refreshAfterAuth(seq); refreshErr == nil {
+					continue
+				}
 			}
 			return nil, nil, ErrCanvasAuth
 		case response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound:
@@ -356,14 +477,16 @@ func (client *canvasClient) doGet(rawURL string) ([]byte, http.Header, error) {
 			return nil, nil, ErrCanvasNotFound
 		case response.StatusCode == http.StatusTooManyRequests:
 			_ = response.Body.Close()
-			if attempt == 0 {
+			if !transientRetried {
+				transientRetried = true
 				time.Sleep(2 * time.Second)
 				continue
 			}
 			return nil, nil, errors.New("Canvas 请求过于频繁，请稍后再试")
 		case response.StatusCode >= 500:
 			_ = response.Body.Close()
-			if attempt == 0 {
+			if !transientRetried {
+				transientRetried = true
 				time.Sleep(700 * time.Millisecond)
 				continue
 			}
@@ -1362,7 +1485,7 @@ func (c *Canvas) downloadItemOnce(ctx context.Context, item CanvasItem, target, 
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{Timeout: 5 * time.Minute, Jar: canvasClient.http.Jar, CheckRedirect: func(*http.Request, []*http.Request) error {
+	client := &http.Client{Timeout: 5 * time.Minute, Jar: canvasClient.jar(), CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)

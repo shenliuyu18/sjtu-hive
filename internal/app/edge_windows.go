@@ -322,3 +322,7 @@ func ensureEdgeProfile() (string, error) {
 	}
 	return dir, nil
 }
+
+func edgeProfileDir() (string, error) {
+	return ensureEdgeProfile()
+}

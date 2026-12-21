@@ -27,6 +27,10 @@ type Share struct {
 
 	mu    sync.Mutex
 	token string
+	// loginMu singleflights silent re-login after a 401.
+	loginMu sync.Mutex
+	// campusLogin is injectable for tests; nil uses loginWithCampus.
+	campusLogin func(ctx context.Context) (string, error)
 }
 
 type shareState struct {
@@ -50,8 +54,15 @@ func (s *Share) State() shareState {
 	return shareState{LoggedIn: s.token != ""}
 }
 
+func (s *Share) campusLoginToken(ctx context.Context) (string, error) {
+	if s.campusLogin != nil {
+		return s.campusLogin(ctx)
+	}
+	return s.loginWithCampus(ctx)
+}
+
 func (s *Share) Login(ctx context.Context) (shareState, error) {
-	if token, err := s.loginWithCampus(ctx); err == nil {
+	if token, err := s.campusLoginToken(ctx); err == nil {
 		return s.storeToken(token)
 	}
 	token, err := loginShareToken(ctx)
@@ -66,11 +77,35 @@ func (s *Share) LoginSilent(ctx context.Context) (shareState, error) {
 	if s.State().LoggedIn {
 		return shareState{LoggedIn: true}, nil
 	}
-	token, err := s.loginWithCampus(ctx)
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if s.State().LoggedIn {
+		return shareState{LoggedIn: true}, nil
+	}
+	token, err := s.campusLoginToken(ctx)
 	if err != nil {
 		return shareState{}, err
 	}
 	return s.storeToken(token)
+}
+
+// reloginSilent force-refreshes the token after a 401, sharing one login
+// between concurrent failures.
+func (s *Share) reloginSilent(ctx context.Context, stale string) error {
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	s.mu.Lock()
+	current := s.token
+	s.mu.Unlock()
+	if current != "" && current != stale {
+		return nil
+	}
+	token, err := s.campusLoginToken(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.storeToken(token)
+	return err
 }
 
 func (s *Share) storeToken(token string) (shareState, error) {
@@ -80,12 +115,18 @@ func (s *Share) storeToken(token string) (shareState, error) {
 	}
 	s.mu.Lock()
 	s.token = token
-	_ = s.secrets.Save(shareSecret, map[string]string{"token": token})
+	err := s.secrets.Save(shareSecret, map[string]string{"token": token})
 	s.mu.Unlock()
+	if err != nil {
+		return shareState{LoggedIn: true}, fmt.Errorf("传承交大登录状态保存失败：%w", err)
+	}
 	return shareState{LoggedIn: true}, nil
 }
 
 func (s *Share) Logout() shareState {
+	// Serialize with silent re-login so it cannot resurrect the session.
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
 	s.mu.Lock()
 	s.token = ""
 	_ = s.secrets.Delete(shareSecret)
@@ -95,13 +136,15 @@ func (s *Share) Logout() shareState {
 
 // clearToken only removes the token used by the failed request, so a late 401
 // from an old request cannot wipe a newer login.
-func (s *Share) clearToken(used string) {
+func (s *Share) clearToken(used string) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.token == used {
 		s.token = ""
 		_ = s.secrets.Delete(shareSecret)
+		return true
 	}
-	s.mu.Unlock()
+	return false
 }
 
 func shareErrorMessage(message string) string {
@@ -113,12 +156,39 @@ func shareErrorMessage(message string) string {
 	}
 }
 
+// api retries once after a silent campus re-login when the stored token
+// has expired, instead of surfacing a dead session to the user.
 func (s *Share) api(ctx context.Context, method, path string, body any) (json.RawMessage, error) {
+	data, used, err := s.apiOnce(ctx, method, path, body)
+	if !errors.Is(err, errShareAuth) {
+		return data, err
+	}
+	s.mu.Lock()
+	current := s.token
+	s.mu.Unlock()
+	if current != "" && current != used {
+		// A newer login already replaced the failed token; do not
+		// disturb it or replay the request under it implicitly.
+		return nil, err
+	}
+	if reloginErr := s.reloginSilent(ctx, used); reloginErr != nil {
+		if s.State().LoggedIn {
+			// Token is live in memory even if persisting it failed.
+			data, _, err = s.apiOnce(ctx, method, path, body)
+			return data, err
+		}
+		return nil, err
+	}
+	data, _, err = s.apiOnce(ctx, method, path, body)
+	return data, err
+}
+
+func (s *Share) apiOnce(ctx context.Context, method, path string, body any) (json.RawMessage, string, error) {
 	s.mu.Lock()
 	token := s.token
 	s.mu.Unlock()
 	if token == "" {
-		return nil, errShareAuth
+		return nil, token, errShareAuth
 	}
 	var reader io.Reader
 	if body != nil {
@@ -127,7 +197,7 @@ func (s *Share) api(ctx context.Context, method, path string, body any) (json.Ra
 	}
 	request, err := http.NewRequestWithContext(ctx, method, shareAPIBase+path, reader)
 	if err != nil {
-		return nil, err
+		return nil, token, err
 	}
 	request.Header.Set("Auth", token)
 	request.Header.Set("Accept", "application/json")
@@ -137,13 +207,13 @@ func (s *Share) api(ctx context.Context, method, path string, body any) (json.Ra
 	}
 	response, err := (&http.Client{Timeout: 25 * time.Second}).Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("连接传承交大失败：%w", err)
+		return nil, token, fmt.Errorf("连接传承交大失败：%w", err)
 	}
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	_ = response.Body.Close()
 	if response.StatusCode == http.StatusUnauthorized {
 		s.clearToken(token)
-		return nil, errShareAuth
+		return nil, token, errShareAuth
 	}
 	var envelope struct {
 		Success bool            `json:"success"`
@@ -152,24 +222,24 @@ func (s *Share) api(ctx context.Context, method, path string, body any) (json.Ra
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
-			return nil, fmt.Errorf("传承交大返回 HTTP %d", response.StatusCode)
+			return nil, token, fmt.Errorf("传承交大返回 HTTP %d", response.StatusCode)
 		}
-		return data, nil
+		return data, token, nil
 	}
 	if !envelope.Success {
 		if response.StatusCode == http.StatusUnauthorized {
 			s.clearToken(token)
-			return nil, errShareAuth
+			return nil, token, errShareAuth
 		}
 		if message := shareErrorMessage(envelope.Message); message != "" {
-			return nil, errors.New(message)
+			return nil, token, errors.New(message)
 		}
-		return nil, fmt.Errorf("传承交大返回 HTTP %d", response.StatusCode)
+		return nil, token, fmt.Errorf("传承交大返回 HTTP %d", response.StatusCode)
 	}
 	if len(envelope.Data) == 0 {
-		return json.RawMessage("null"), nil
+		return json.RawMessage("null"), token, nil
 	}
-	return envelope.Data, nil
+	return envelope.Data, token, nil
 }
 
 func (s *Share) Banners(ctx context.Context) (json.RawMessage, error) {

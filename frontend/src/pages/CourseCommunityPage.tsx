@@ -1,5 +1,5 @@
 import { BookOpen, LogOut, Search, Star } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { call } from '@/lib/bridge';
 import { cn } from '@/lib/cn';
@@ -221,6 +221,7 @@ export function CourseCommunityPage() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
+  const loginBusyRef = useRef(false);
   const [hot, setHot] = useState<CourseHot | null>(null);
   const [filters, setFilters] = useState<CourseFilters | null>(null);
   const [homeReviews, setHomeReviews] = useState<ReviewList | null>(null);
@@ -349,10 +350,12 @@ export function CourseCommunityPage() {
   };
 
   const login = async () => {
+    if (loginBusyRef.current) return;
     if (!email.trim() || !password) {
       toast.error('请填写邮箱和选课社区密码');
       return;
     }
+    loginBusyRef.current = true;
     setLoginBusy(true);
     try {
       await call<CourseUser>('course.login', email.trim(), password);
@@ -364,6 +367,7 @@ export function CourseCommunityPage() {
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : '登录失败');
     } finally {
+      loginBusyRef.current = false;
       setLoginBusy(false);
     }
   };

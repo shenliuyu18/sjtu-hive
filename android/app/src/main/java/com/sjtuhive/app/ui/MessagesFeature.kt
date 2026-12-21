@@ -124,10 +124,16 @@ fun MessagesScreen(
             }
             return Triple(collected, groups.sumOf { it.unread }, groups)
         }
-        val result = runCatching { fetch() }.recoverCatching {
-            // 交我办首页会话过期时，先静默走一次 SSO 再重试。
+        val result = try {
+            Result.success(fetch())
+        } catch (error: com.sjtuhive.app.data.CampusAuthException) {
+            // 只有确认登录失效才静默续期重试；断网不触发续期。
             CampusSession.refresh(context, "my.sjtu.edu.cn")
-            fetch()
+            runCatching { fetch() }
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Result.failure(error)
         }
         result.onSuccess { (fetched, total, _) ->
             val list = fetched.distinctBy { it.id }.sortedByDescending { it.createdAt }
@@ -409,6 +415,8 @@ fun LoginWebView(
                 settings.domStorageEnabled = true
                 settings.userAgentString = HiveHttp.USER_AGENT
                 CookieManager.getInstance().setAcceptCookie(true)
+                // jAccount SSO 跳转链跨域种 cookie，需要第三方 cookie。
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                         val target = url ?: return false
@@ -439,6 +447,12 @@ fun LoginWebView(
                 loadUrl(startUrl)
                 onWebView?.invoke(this)
             }
+        },
+        onRelease = { view ->
+            // 先收割 cookie 再销毁，避免登录刚完成就关窗口丢票；销毁防 WebView 泄漏。
+            runCatching { HiveSession.refreshFromWebView(view.context) }
+            view.stopLoading()
+            view.destroy()
         },
     )
 }

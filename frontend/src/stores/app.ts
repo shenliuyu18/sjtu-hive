@@ -53,9 +53,11 @@ export const useApp = create<AppStore>((set, get) => ({
     } finally {
       const settings = useSettings.getState();
       if (!settings.loaded) {
+        // 只放行进界面，不闩锁：原 load 仍在跑，迟到成功会自己清掉错误；
+        // 若最终失败/超时，横幅上的「重试读取设置」可再次 load(true)。
         useSettings.setState({
           loaded: true,
-          error: '初始化超时：未能读取本机设置，已按默认值进入。可以重试或查看日志。',
+          error: '初始化超时：未能读取本机设置，已按默认值进入。可以点「重试读取设置」或查看日志。',
         });
       }
       const state = useSettings.getState().state;

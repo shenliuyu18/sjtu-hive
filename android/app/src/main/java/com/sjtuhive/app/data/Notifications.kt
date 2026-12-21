@@ -98,6 +98,14 @@ object HiveNotifications {
         )
     }
 
+    fun cancel(context: Context) {
+        runCatching {
+            val work = WorkManager.getInstance(context)
+            work.cancelUniqueWork("hive-notifications")
+            work.cancelUniqueWork("hive-notifications-now")
+        }
+    }
+
     /** 开机/升级后重新登记轮询，保证应用没打开时也能检查消息。 */
     fun ensureScheduled(context: Context) {
         if (!HiveSession.isLoggedIn(context)) return
@@ -123,8 +131,10 @@ class NotificationWorker(
         var notified = 0
         var portalBaselined = !portalFirst
         var mailBaselined = !mailFirst
+        var failed = false
+        var authFailed = false
 
-        runCatching {
+        val portalResult = runCatching {
             val api = HiveApi(context)
             for (group in api.groups().filter { it.unread > 0 }) {
                 for (message in api.messages(group)) {
@@ -148,8 +158,12 @@ class NotificationWorker(
             // 只有真正走完一次交我办同步，才认为基线建立完成。
             portalBaselined = true
         }
+        if (portalResult.isFailure) {
+            failed = true
+            if (portalResult.exceptionOrNull() is CampusAuthException) authFailed = true
+        }
 
-        runCatching {
+        val mailResult = runCatching {
             val mailApi = MailApi(context)
             if (mailApi.account() == null) {
                 mailBaselined = true
@@ -174,6 +188,7 @@ class NotificationWorker(
             }
             mailBaselined = true
         }
+        if (mailResult.isFailure) failed = true
 
         prefs.edit()
             .putBoolean("portal_baseline", portalBaselined)
@@ -182,6 +197,21 @@ class NotificationWorker(
             .putStringSet("portal_seen", seenPortal.toList().takeLast(200).toSet())
             .putStringSet("mail_seen", seenMail.toList().takeLast(200).toSet())
             .apply()
-        Result.success()
+        // 后台无法续期：失败有限次重试，确认登录失效后通知用户，而不是全静默。
+        when {
+            !failed -> Result.success()
+            runAttemptCount < 3 -> Result.retry()
+            else -> {
+                if (authFailed) {
+                    HiveNotifications.notify(
+                        context,
+                        "hive-auth-expired".hashCode() and 0x7FFFFFF,
+                        "登录已失效",
+                        "后台同步无法续期，请打开应用重新登录 jAccount",
+                    )
+                }
+                Result.success()
+            }
+        }
     }
 }

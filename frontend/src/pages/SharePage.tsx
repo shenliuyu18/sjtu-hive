@@ -2,7 +2,7 @@ import { Download, ExternalLink, LogOut, Search, Share2 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createLatest } from '@/lib/latest';
 import { toast } from 'sonner';
-import { call } from '@/lib/bridge';
+import { call, isAuthError } from '@/lib/bridge';
 import { cn } from '@/lib/cn';
 import { formatDate } from '@/lib/format';
 import { Badge, Card, EmptyState, PageHeader, Spinner } from '@/components/ui/Misc';
@@ -104,6 +104,7 @@ function fileNameOf(value: unknown): string {
 export function SharePage() {
   const [state, setState] = useState<ShareState | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
+  const loginBusyRef = useRef(false);
   const [autoTrying, setAutoTrying] = useState(false);
   const [autoError, setAutoError] = useState('');
   const [banners, setBanners] = useState<JsonObject[]>([]);
@@ -124,7 +125,7 @@ export function SharePage() {
 
   const handleError = useCallback((cause: unknown, fallback: string) => {
     const message = cause instanceof Error ? cause.message : fallback;
-    if (message.includes('登录已失效')) {
+    if (isAuthError(cause)) {
       setState({ loggedIn: false });
       setCourses([]);
       setMaterials([]);
@@ -187,6 +188,8 @@ export function SharePage() {
   }, []);
 
   const login = async () => {
+    if (loginBusyRef.current) return;
+    loginBusyRef.current = true;
     setLoginBusy(true);
     const toastId = toast.loading('请在打开的 Edge 窗口中完成 jAccount 登录…');
     try {
@@ -197,11 +200,14 @@ export function SharePage() {
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : '登录失败', { id: toastId });
     } finally {
+      loginBusyRef.current = false;
       setLoginBusy(false);
     }
   };
 
   const retryAutoLogin = async () => {
+    if (loginBusyRef.current) return;
+    loginBusyRef.current = true;
     setAutoError('');
     setAutoTrying(true);
     try {
@@ -214,6 +220,7 @@ export function SharePage() {
     } catch (cause) {
       setAutoError(cause instanceof Error ? cause.message : '自动登录失败，请重试');
     } finally {
+      loginBusyRef.current = false;
       setAutoTrying(false);
     }
   };

@@ -1,7 +1,9 @@
 package app
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -147,6 +149,14 @@ type Mail struct {
 	imapMu sync.Mutex
 	client *imapclient.Client
 
+	// Auth circuit breaker: a dead password must not be retried by the
+	// background poll forever (account lockout risk). Keyed by credential
+	// fingerprint so configuring a new password resets it.
+	authMu           sync.Mutex
+	authFailures     int
+	authBlockedUntil time.Time
+	authFingerprint  string
+
 	statusMu sync.Mutex
 	status   MailSyncStatus
 }
@@ -235,6 +245,62 @@ func (m *Mail) credentials() (*MailCredential, error) {
 	return &credential, nil
 }
 
+var errMailAuthBlocked = errors.New("邮箱登录失败次数过多，已暂停自动重试")
+
+func mailCredentialFingerprint(credential *MailCredential) string {
+	sum := sha256.Sum256([]byte(credential.Address + "\x00" + credential.Password))
+	return hex.EncodeToString(sum[:])
+}
+
+func mailAuthCooldown(failures int) time.Duration {
+	steps := []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
+	if failures < 1 {
+		failures = 1
+	}
+	if failures > len(steps) {
+		failures = len(steps)
+	}
+	return steps[failures-1]
+}
+
+// checkMailAuthBreaker returns an error while login attempts are paused.
+func (m *Mail) checkMailAuthBreaker(credential *MailCredential, now time.Time) error {
+	fingerprint := mailCredentialFingerprint(credential)
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	if fingerprint != m.authFingerprint {
+		m.authFingerprint = fingerprint
+		m.authFailures = 0
+		m.authBlockedUntil = time.Time{}
+		return nil
+	}
+	if now.Before(m.authBlockedUntil) {
+		return fmt.Errorf("%w（%s 后再试，或在设置中重新配置邮箱密码）",
+			errMailAuthBlocked, m.authBlockedUntil.Format("15:04"))
+	}
+	return nil
+}
+
+func (m *Mail) recordMailAuthFailure(credential *MailCredential, now time.Time) {
+	fingerprint := mailCredentialFingerprint(credential)
+	m.authMu.Lock()
+	defer m.authMu.Unlock()
+	if fingerprint != m.authFingerprint {
+		m.authFingerprint = fingerprint
+		m.authFailures = 0
+	}
+	m.authFailures++
+	m.authBlockedUntil = now.Add(mailAuthCooldown(m.authFailures))
+}
+
+func (m *Mail) resetMailAuthBreaker() {
+	m.authMu.Lock()
+	m.authFailures = 0
+	m.authBlockedUntil = time.Time{}
+	m.authFingerprint = ""
+	m.authMu.Unlock()
+}
+
 func (m *Mail) State() (MailState, error) {
 	account, err := m.account()
 	if err != nil {
@@ -303,6 +369,7 @@ func (m *Mail) Configure(input map[string]any) (MailState, error) {
 	if err := m.secrets.Save("mail-credentials", MailCredential{Address: address, Password: password}); err != nil {
 		return MailState{}, err
 	}
+	m.resetMailAuthBreaker()
 	state, _ := m.State()
 	if m.emit != nil {
 		m.emit("mail.state", state)
@@ -362,6 +429,7 @@ func (m *Mail) Disconnect() (MailState, error) {
 		m.client = nil
 	}
 	m.imapMu.Unlock()
+	m.resetMailAuthBreaker()
 	_ = m.secrets.Delete("mail-credentials")
 	_, _ = m.db.Exec(`DELETE FROM mail_messages`)
 	_, _ = m.db.Exec(`DELETE FROM mail_folders`)
@@ -394,6 +462,9 @@ func (m *Mail) connectLocked() error {
 	if err != nil {
 		return err
 	}
+	if err := m.checkMailAuthBreaker(credential, time.Now()); err != nil {
+		return err
+	}
 	addr := net.JoinHostPort(account.IMAPHost, strconv.Itoa(account.IMAPPort))
 	client, err := imapclient.DialTLS(addr, nil)
 	if err != nil {
@@ -402,8 +473,13 @@ func (m *Mail) connectLocked() error {
 	client.Timeout = 45 * time.Second
 	if err := client.Login(credential.Address, credential.Password); err != nil {
 		_ = client.Logout()
+		// The server was reachable and rejected LOGIN: count it toward
+		// the breaker so background polls back off instead of hammering
+		// a dead password. Dial failures above do not count.
+		m.recordMailAuthFailure(credential, time.Now())
 		return fmt.Errorf("邮箱登录失败：%w", err)
 	}
+	m.resetMailAuthBreaker()
 	m.client = client
 	return nil
 }

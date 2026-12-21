@@ -117,9 +117,8 @@ fun BackupPage(context: android.content.Context, modifier: Modifier = Modifier) 
             Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
         }
         Text(
-            "备份包含：账号与主题设置、待办、页面缓存、邮箱凭据。" +
-                "加密备份用口令保护；未加密的备份里邮箱密码是明文，请只放在自己可信的位置。" +
-                "与桌面端的备份不通用。",
+            "备份包含：主题等非敏感设置与待办；登录会话和各类令牌不会进备份。" +
+                "邮箱凭据只包含在口令加密备份中。与桌面端的备份不通用。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

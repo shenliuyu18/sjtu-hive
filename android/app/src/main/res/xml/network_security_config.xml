@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 明文流量只允许本机回环（课堂视频本地流代理 127.0.0.1）。
+     旧配置对整个 sjtu.edu.cn / cofile.net 子域放行 cleartext，范围过宽：
+     任一子域被降级到 http 时会话 cookie 都会明文传输。校园站点均支持 https。 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">sjtu.edu.cn</domain>
-        <domain includeSubdomains="true">cofile.net</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
     </domain-config>
 </network-security-config>

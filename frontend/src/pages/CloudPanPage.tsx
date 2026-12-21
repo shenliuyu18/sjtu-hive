@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { call } from '@/lib/bridge';
+import { call, errorMessage, isAuthError } from '@/lib/bridge';
 import { createLatest } from '@/lib/latest';
 import type { CloudPanFile, CloudPanList, CloudPanState, DocumentContent } from '@/lib/models';
 import { formatBytes, formatDate } from '@/lib/format';
@@ -78,8 +78,13 @@ export function CloudPanPage() {
       setPath(target);
       setListError('');
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : '读取云盘失败';
+      const message = errorMessage(cause, '读取云盘失败');
       setListError(message);
+      if (isAuthError(cause)) {
+        setState((current) =>
+          current ? { ...current, connected: false, error: message } : current,
+        );
+      }
       toast.error(message);
     } finally {
       setLoading(false);
@@ -103,7 +108,10 @@ export function CloudPanPage() {
     };
   }, [load]);
 
+  const loginInFlight = useRef(false);
   const login = async () => {
+    if (loginInFlight.current) return;
+    loginInFlight.current = true;
     setLoggingIn(true);
     try {
       const value = await call<CloudPanState>('cloudPan.login');
@@ -111,18 +119,21 @@ export function CloudPanPage() {
       toast.success('交大云盘已连接');
       await load('');
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : '登录失败';
+      const message = errorMessage(cause, '登录失败');
+      // 旧状态先展开、失败字段后写：否则 current 里的 connected/error
+      // 会把这次登录失败覆盖掉，界面还显示已连接/旧错误。
       setState((current) => ({
-        connected: false,
         account: '',
         usedBytes: 0,
         totalBytes: 0,
         lastSyncedAt: '',
-        error: message,
         ...(current ?? {}),
+        connected: false,
+        error: message,
       }));
       toast.error(message);
     } finally {
+      loginInFlight.current = false;
       setLoggingIn(false);
     }
   };

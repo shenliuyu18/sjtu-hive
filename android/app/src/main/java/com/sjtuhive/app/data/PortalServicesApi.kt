@@ -109,7 +109,8 @@ class PortalServicesApi(private val context: Context) {
             method = if (favorite) "PUT" else "DELETE",
             jsonBody = "{}",
         )
-        if (result.code == 401 || result.code == 403) throw CampusAuthException("交我办登录已失效")
+        if (result.code == 401) throw CampusAuthException("交我办登录已失效")
+        if (result.code == 403) error("没有访问权限（HTTP 403）")
         if (result.code !in 200..299) error("收藏失败：HTTP ${result.code}")
         runCatching { JSONObject(result.body) }.getOrNull()?.let { body ->
             val errno = body.opt("errno")
@@ -163,8 +164,15 @@ class PortalServicesApi(private val context: Context) {
     }
 
     private suspend fun fetchJson(path: String): JSONObject {
-        val result = HiveHttp.raw(context, "$ORIGIN$path", "$ORIGIN/ui/app/")
-        if (result.code == 401 || result.code == 403) throw CampusAuthException("交我办登录已失效，请重新登录")
+        var result = HiveHttp.raw(context, "$ORIGIN$path", "$ORIGIN/ui/app/")
+        if (result.code == 401) {
+            // 办事大厅会话过期先静默续期再重试一次，而不是直接报登录失效。
+            if (CampusSession.refresh(context, "my.sjtu.edu.cn")) {
+                result = HiveHttp.raw(context, "$ORIGIN$path", "$ORIGIN/ui/app/")
+            }
+        }
+        if (result.code == 401) throw CampusAuthException("交我办登录已失效，请重新登录")
+        if (result.code == 403) error("没有访问权限（HTTP 403）")
         if (result.code !in 200..299) error("交我办返回 HTTP ${result.code}")
         return runCatching { JSONObject(result.body) }
             .getOrElse { throw IllegalStateException("交我办响应无法识别") }

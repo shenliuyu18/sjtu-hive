@@ -76,9 +76,11 @@ class SchoolCalendarApi(private val context: Context) {
                     HiveCache.putArray(context, "calendar:events:${start}-${end}", snapshot)
                 }
             }
-        } catch (error: Exception) {
-            // 首次登录或日程会话过期时，OkHttp 的 SSO 链路未必能拿到日历会话，
-            // 先用隐藏 WebView 静默登录一次日历站，再重试。
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (error: CampusAuthException) {
+            // 只有确认是登录问题才静默续期重试；断网/服务器错误原样抛出，
+            // 不要每次断网都触发一轮 WebView 续期。
             CampusSession.refresh(context, "calendar.sjtu.edu.cn")
             loadEvents(start, end)
         }
@@ -108,7 +110,14 @@ class SchoolCalendarApi(private val context: Context) {
     }
 
     private suspend fun ensureSession() {
-        if (runCatching { accountName() }.isSuccess) return
+        try {
+            accountName()
+            return
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: CampusAuthException) {
+            // 登录问题才走下面的 SSO 页面；网络错误直接抛出。
+        }
         for (page in listOf(
             "https://my.sjtu.edu.cn/ui/calendar/",
             "https://calendar.sjtu.edu.cn/?tenantUserId=",
@@ -149,16 +158,22 @@ class SchoolCalendarApi(private val context: Context) {
     }
 
     private suspend fun requestJson(url: String): JSONObject {
-        val body = try {
-            HiveHttp.get(context, url, "https://calendar.sjtu.edu.cn/")
-        } catch (error: Exception) {
-            throw CampusAuthException(error.message ?: "日程服务无法连接")
-        }
+        // HiveHttp.get 已把 401 抛成 CampusAuthException；网络错误原样抛出，
+        // 不再一律包装成登录失效（否则断网也会触发续期/误导重登）。
+        val body = HiveHttp.get(context, url, "https://calendar.sjtu.edu.cn/")
         val payload = runCatching { JSONObject(body) }.getOrElse {
-            throw CampusAuthException("登录已失效，请重新登录")
+            // 返回 HTML 多半是被重定向到登录页。
+            if (body.contains("<html", ignoreCase = true)) {
+                throw CampusAuthException("登录已失效，请重新登录")
+            }
+            throw IllegalStateException("日程服务返回的数据无法识别")
         }
         if (!payload.optBoolean("success", true)) {
-            throw CampusAuthException(payload.optString("msg", "日程服务返回失败"))
+            val message = payload.optString("msg", "日程服务返回失败")
+            if (message.contains("登录") || message.contains("未授权")) {
+                throw CampusAuthException(message)
+            }
+            throw IllegalStateException(message)
         }
         return payload
     }

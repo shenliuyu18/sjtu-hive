@@ -25,8 +25,9 @@ import (
 	"time"
 )
 
+var shuiyuanOrigin = "https://shuiyuan.sjtu.edu.cn"
+
 const (
-	shuiyuanOrigin      = "https://shuiyuan.sjtu.edu.cn"
 	shuiyuanHost        = "shuiyuan.sjtu.edu.cn"
 	shuiyuanFeaturedTag = "精品"
 )
@@ -176,6 +177,7 @@ type Shuiyuan struct {
 	campusMu       sync.Mutex
 	campusClient   *http.Client
 	campusUsername string
+	campusGen      uint64
 
 	authMu  sync.Mutex
 	pending *shuiyuanPendingAuth
@@ -390,6 +392,18 @@ func (s *Shuiyuan) request(method, path string, body any) ([]byte, error) {
 		if !errors.Is(keyErr, ErrShuiyuanAuth) {
 			return nil, keyErr
 		}
+		// Falling back to the campus session is only safe when it is the
+		// same account the key was bound to; otherwise writes would go
+		// out under a different identity without the user noticing.
+		if _, campusErr := s.campusSessionClient(); campusErr != nil {
+			return nil, keyErr
+		}
+		s.campusMu.Lock()
+		campusUsername := s.campusUsername
+		s.campusMu.Unlock()
+		if credential.Username == "" || !strings.EqualFold(campusUsername, credential.Username) {
+			return nil, fmt.Errorf("%w（当前 jAccount 账号与水源绑定账号不一致，已停止自动切换身份）", ErrShuiyuanAuth)
+		}
 	}
 	return s.requestWithCampus(method, path, body)
 }
@@ -398,7 +412,12 @@ func (s *Shuiyuan) campusSessionClient() (*http.Client, error) {
 	s.campusMu.Lock()
 	defer s.campusMu.Unlock()
 	if s.campusClient != nil {
-		return s.campusClient, nil
+		if s.campus == nil || s.campusGen == s.campus.Generation() {
+			return s.campusClient, nil
+		}
+		// Campus identity changed; the cached session is the old account.
+		s.campusClient = nil
+		s.campusUsername = ""
 	}
 	if s.campus == nil || !s.campus.Connected() {
 		return nil, errors.New("请先在设置中登录 jAccount")
@@ -437,12 +456,14 @@ func (s *Shuiyuan) campusSessionClient() (*http.Client, error) {
 	}
 	s.campusClient = client
 	s.campusUsername = current.CurrentUser.Username
+	s.campusGen = s.campus.Generation()
 	return client, nil
 }
 
 func (s *Shuiyuan) clearCampusClient() {
 	s.campusMu.Lock()
 	s.campusClient = nil
+	s.campusUsername = ""
 	s.campusMu.Unlock()
 }
 

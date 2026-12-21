@@ -2,15 +2,20 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,16 +50,47 @@ type CampusSession struct {
 
 	client         *http.Client
 	redirectClient *http.Client
-	saveTimer      *time.Timer
-	lastRenew      time.Time
+
+	// generation increments whenever the jAccount identity changes (login,
+	// logout, account switch, backup restore). Modules that cache
+	// campus-derived sessions compare it to drop stale snapshots.
+	generation      atomic.Uint64
+	authFingerprint string
+	// cleared marks an explicit logout/restore-to-empty, distinguishing it
+	// from a never-logged-in session whose jar may still receive JAAuth.
+	cleared bool
+
+	// Save pipeline: scheduleSave bumps saveGen and debounces; flushGen only
+	// writes when its generation is still current, and saveMu serializes the
+	// actual secret-store writes against Clear/Reload so a late timer can
+	// never resurrect cleared or pre-restore cookies.
+	saveMu    sync.Mutex
+	saveTimer *time.Timer
+	saveGen   uint64
+	saveDirty bool
+
+	// Renewal is singleflighted through renewMu. lastRenewSuccess drives the
+	// success cooldown; failures back off separately instead of consuming
+	// the cooldown up front.
+	renewMu          sync.Mutex
+	renewEpoch       atomic.Uint64
+	lastRenewSuccess time.Time
+	renewFailures    int
+	renewRetryAfter  time.Time
+
+	// clearProfile wipes the Edge login profile cookies on logout so the
+	// next login cannot silently reuse the previous account. Injectable
+	// for tests.
+	clearProfile func() error
 }
 
 func NewCampusSession(secrets *SecretStore, emit func(string, any), logger *slog.Logger) *CampusSession {
 	session := &CampusSession{
-		cookies: make(map[string]cookieRecord),
-		secrets: secrets,
-		emit:    emit,
-		logger:  logger,
+		cookies:      make(map[string]cookieRecord),
+		secrets:      secrets,
+		emit:         emit,
+		logger:       logger,
+		clearProfile: clearEdgeProfileCookies,
 	}
 	session.client = &http.Client{
 		Jar:     session,
@@ -76,7 +112,47 @@ func NewCampusSession(secrets *SecretStore, emit func(string, any), logger *slog
 		}
 		session.updatedAt = snapshot.UpdatedAt
 	}
+	session.authFingerprint = session.authFingerprintLocked()
 	return session
+}
+
+// Generation identifies the current jAccount identity. It changes on login,
+// logout, account switch and backup restore, but not on ordinary session
+// renewal, so campus-derived caches can key off it.
+func (s *CampusSession) Generation() uint64 {
+	return s.generation.Load()
+}
+
+// authFingerprintLocked hashes the live JAAuthCookie values. Caller holds mu
+// (or the session is not yet shared).
+func (s *CampusSession) authFingerprintLocked() string {
+	now := time.Now()
+	values := make([]string, 0, 2)
+	for _, cookie := range s.cookies {
+		if !strings.EqualFold(cookie.Name, "JAAuthCookie") || cookie.Value == "" {
+			continue
+		}
+		if !cookie.Expires.IsZero() && cookie.Expires.Before(now) {
+			continue
+		}
+		values = append(values, cookie.Domain+"\x00"+cookie.Value)
+	}
+	if len(values) == 0 {
+		return ""
+	}
+	sort.Strings(values)
+	sum := sha256.Sum256([]byte(strings.Join(values, "\x00")))
+	return hex.EncodeToString(sum[:])
+}
+
+// noteIdentityLocked bumps the generation when the jAccount identity changed.
+// Caller holds mu.
+func (s *CampusSession) noteIdentityLocked() {
+	fingerprint := s.authFingerprintLocked()
+	if fingerprint != s.authFingerprint {
+		s.authFingerprint = fingerprint
+		s.generation.Add(1)
+	}
 }
 
 func cookieKey(cookie cookieRecord) string {
@@ -90,6 +166,7 @@ func cookieHost(domain string) string {
 func (s *CampusSession) SetCookies(requestURL *url.URL, cookies []*http.Cookie) {
 	s.mu.Lock()
 	changed := false
+	loggedOut := s.cleared
 	for _, cookie := range cookies {
 		domain := cookie.Domain
 		hostOnly := false
@@ -101,6 +178,11 @@ func (s *CampusSession) SetCookies(requestURL *url.URL, cookies []*http.Cookie) 
 			hostOnly = true
 		} else if !strings.HasPrefix(domain, ".") {
 			hostOnly = true
+		}
+		if loggedOut && strings.EqualFold(cookie.Name, "JAAuthCookie") {
+			// An in-flight renewal finishing after logout must not
+			// resurrect the credential; logins go through Replace.
+			continue
 		}
 		record := cookieRecord{
 			Domain:   domain,
@@ -130,6 +212,7 @@ func (s *CampusSession) SetCookies(requestURL *url.URL, cookies []*http.Cookie) 
 	}
 	if changed {
 		s.updatedAt = Now()
+		s.noteIdentityLocked()
 	}
 	s.mu.Unlock()
 	if changed {
@@ -198,22 +281,75 @@ func (s *CampusSession) Cookies(u *url.URL) []*http.Cookie {
 
 func (s *CampusSession) scheduleSave() {
 	s.mu.Lock()
+	s.saveGen++
+	gen := s.saveGen
+	s.saveDirty = true
 	if s.saveTimer != nil {
 		s.saveTimer.Stop()
 	}
 	s.saveTimer = time.AfterFunc(400*time.Millisecond, func() {
-		s.mu.Lock()
-		cookies := make([]cookieRecord, 0, len(s.cookies))
-		for _, cookie := range s.cookies {
-			cookies = append(cookies, cookie)
-		}
-		updatedAt := s.updatedAt
-		s.mu.Unlock()
-		if err := s.secrets.Save("campus-session", campusSnapshot{Cookies: cookies, UpdatedAt: updatedAt}); err != nil && s.logger != nil {
+		if err := s.flushGen(gen); err != nil && s.logger != nil {
 			s.logger.Warn("save campus session", "error", err)
 		}
 	})
 	s.mu.Unlock()
+}
+
+// flushGen persists the current cookies if gen is still the latest save
+// generation. A superseded generation (Clear, Reload or a newer schedule
+// happened meanwhile) is dropped instead of overwriting newer state.
+func (s *CampusSession) flushGen(gen uint64) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	s.mu.Lock()
+	if gen != s.saveGen || !s.saveDirty {
+		s.mu.Unlock()
+		return nil
+	}
+	cookies := make([]cookieRecord, 0, len(s.cookies))
+	for _, cookie := range s.cookies {
+		cookies = append(cookies, cookie)
+	}
+	updatedAt := s.updatedAt
+	s.saveDirty = false
+	s.mu.Unlock()
+	if err := s.secrets.Save("campus-session", campusSnapshot{Cookies: cookies, UpdatedAt: updatedAt}); err != nil {
+		s.mu.Lock()
+		if gen == s.saveGen {
+			s.saveDirty = true
+		}
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// Flush synchronously persists any pending debounced save. Shutdown calls it
+// so a login completed just before quitting is not lost.
+func (s *CampusSession) Flush() error {
+	s.mu.Lock()
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+	}
+	gen := s.saveGen
+	s.mu.Unlock()
+	return s.flushGen(gen)
+}
+
+// PrepareExternalReplace quiesces the save pipeline before the secret store
+// is swapped underneath the session (backup restore): pending timers are
+// invalidated and any in-flight save finishes first, so restored cookies
+// cannot be overwritten by a pre-restore snapshot.
+func (s *CampusSession) PrepareExternalReplace() {
+	s.mu.Lock()
+	s.saveGen++
+	s.saveDirty = false
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+	}
+	s.mu.Unlock()
+	s.saveMu.Lock()
+	s.saveMu.Unlock()
 }
 
 func (s *CampusSession) emitStatus() {
@@ -248,9 +384,43 @@ func (s *CampusSession) authenticatedLocked() bool {
 		}
 		active = append(active, cookie)
 	}
-	return hasCampusAuth(active)
+	return hasJAAuth(active)
 }
 
+// hasJAAuth reports whether a live jAccount credential is present. That alone
+// is enough to silently renew site sessions, so it is the "connected" test;
+// a missing or expired i.sjtu.edu.cn JSESSIONID must not force a re-login.
+func hasJAAuth(cookies []cookieRecord) bool {
+	for _, cookie := range cookies {
+		if strings.EqualFold(cookie.Name, "JAAuthCookie") && cookie.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *CampusSession) hasJAAuthNow() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.authenticatedLocked()
+}
+
+func (s *CampusSession) jsessionIDValue() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for _, cookie := range s.cookies {
+		if strings.EqualFold(cookie.Name, "JSESSIONID") &&
+			strings.Contains(strings.ToLower(cookie.Domain), "i.sjtu.edu.cn") &&
+			(cookie.Expires.IsZero() || cookie.Expires.After(now)) {
+			return cookie.Value
+		}
+	}
+	return ""
+}
+
+// hasCampusAuth is the stricter pair used while waiting for the Edge login
+// window to finish, so the teaching-site session is captured too.
 func hasCampusAuth(cookies []cookieRecord) bool {
 	hasAuth := false
 	hasSession := false
@@ -276,7 +446,11 @@ func cookieDomainForHeader(name string) string {
 	}
 }
 
-func (s *CampusSession) Replace(cookies []cookieRecord) {
+// Replace swaps in a fresh login and persists it synchronously: a login that
+// only lives in the 400ms debounce window would be lost on quit.
+func (s *CampusSession) Replace(cookies []cookieRecord) error {
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
 	s.mu.Lock()
 	s.cookies = make(map[string]cookieRecord, len(cookies))
 	for _, cookie := range cookies {
@@ -287,14 +461,29 @@ func (s *CampusSession) Replace(cookies []cookieRecord) {
 		s.cookies[cookieKey(cookie)] = cookie
 	}
 	s.updatedAt = Now()
+	s.noteIdentityLocked()
+	s.cleared = s.authFingerprint == ""
+	s.saveGen++
+	gen := s.saveGen
+	s.saveDirty = true
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+	}
 	s.mu.Unlock()
-	s.scheduleSave()
+	err := s.flushGen(gen)
 	s.emitStatus()
+	if err != nil {
+		return fmt.Errorf("登录状态保存失败：%w", err)
+	}
+	return nil
 }
 
 // Reload swaps the in-memory cookies for the stored ones, used after a backup
-// restore replaced the secret store.
+// restore replaced the secret store. The save pipeline is quiesced first so
+// a pending pre-restore snapshot cannot overwrite the restored session.
 func (s *CampusSession) Reload() {
+	s.PrepareExternalReplace()
+	s.saveMu.Lock()
 	var snapshot campusSnapshot
 	ok, err := s.secrets.Load("campus-session", &snapshot)
 	if err != nil && s.logger != nil {
@@ -310,17 +499,46 @@ func (s *CampusSession) Reload() {
 	} else {
 		s.updatedAt = ""
 	}
+	s.noteIdentityLocked()
+	s.cleared = s.authFingerprint == ""
 	s.mu.Unlock()
+	s.saveMu.Unlock()
 	s.emitStatus()
 }
 
-func (s *CampusSession) Clear() {
+// Clear drops the login everywhere it lives: memory, the secret store and
+// the Edge login profile (otherwise the next Edge login silently reuses the
+// previous account). Pending debounced saves are invalidated first.
+func (s *CampusSession) Clear() error {
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
 	s.mu.Lock()
 	s.cookies = make(map[string]cookieRecord)
 	s.updatedAt = ""
+	s.noteIdentityLocked()
+	s.cleared = true
+	s.saveGen++
+	s.saveDirty = false
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+	}
 	s.mu.Unlock()
-	_ = s.secrets.Delete("campus-session")
+	s.saveMu.Lock()
+	err := s.secrets.Delete("campus-session")
+	s.saveMu.Unlock()
 	s.emitStatus()
+	if err != nil {
+		return err
+	}
+	if s.clearProfile != nil {
+		if profileErr := s.clearProfile(); profileErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("clear edge login profile", "error", profileErr)
+			}
+			return fmt.Errorf("已退出登录，但清理登录窗口缓存失败，下次登录可能仍是原账号：%w", profileErr)
+		}
+	}
+	return nil
 }
 
 func (s *CampusSession) ImportCookieHeader(text string) error {
@@ -369,8 +587,7 @@ func (s *CampusSession) ImportCookieHeader(text string) error {
 			if err := validateCampusImport(cookies); err != nil {
 				return err
 			}
-			s.Replace(cookies)
-			return nil
+			return s.Replace(cookies)
 		}
 	}
 	cookies := make([]cookieRecord, 0)
@@ -398,64 +615,99 @@ func (s *CampusSession) ImportCookieHeader(text string) error {
 	if err := validateCampusImport(cookies); err != nil {
 		return err
 	}
-	s.Replace(cookies)
-	return nil
+	return s.Replace(cookies)
 }
 
 func validateCampusImport(cookies []cookieRecord) error {
-	if hasCampusAuth(cookies) {
+	// JAAuthCookie alone is enough: the first teaching-site request silently
+	// renews the i.sjtu.edu.cn session from it.
+	if hasJAAuth(cookies) {
 		return nil
 	}
-	missing := make([]string, 0, 2)
-	names := map[string]bool{}
-	for _, cookie := range cookies {
-		names[strings.ToLower(cookie.Name)] = true
-	}
-	if !names["jaauthcookie"] {
-		missing = append(missing, "JAAuthCookie")
-	}
-	if !names["jsessionid"] {
-		missing = append(missing, "i.sjtu.edu.cn 的 JSESSIONID")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("Cookie 缺少 %s，请从已登录教学网的浏览器复制完整 Cookie", strings.Join(missing, " 和 "))
-	}
-	return errors.New("Cookie 中的 JSESSIONID 不属于 i.sjtu.edu.cn，请重新从教学网页面复制")
+	return errors.New("Cookie 缺少 JAAuthCookie，请从已登录教学网的浏览器复制完整 Cookie")
 }
 
 // Request 在会话失效时先用 jAccount 单点登录静默续期，再重试一次。
 func (s *CampusSession) Request(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, error) {
+	epoch := s.renewEpoch.Load()
 	data, err := s.doRequest(ctx, method, rawURL, headers, body)
 	if !errors.Is(err, ErrCampusAuth) {
 		return data, err
 	}
-	if renewErr := s.renew(ctx, rawURL); renewErr != nil {
+	renewErr := s.renew(ctx, rawURL, epoch)
+	if renewErr != nil && !errors.Is(renewErr, errRenewCooldown) {
 		if s.logger != nil {
 			s.logger.Warn("campus session renew skipped", "error", renewErr)
 		}
 		return nil, err
 	}
-	if s.logger != nil {
+	if renewErr == nil && s.logger != nil {
 		s.logger.Info("campus session renewed", "url", rawURL)
 	}
 	return s.doRequest(ctx, method, rawURL, headers, body)
 }
 
+// RequestNoRenew performs a single attempt without the renew-and-replay
+// step. Callers whose request body embeds session-bound tokens (exam CSRF)
+// use it so a renewal never replays stale tokens; they renew explicitly and
+// rebuild the request instead.
+func (s *CampusSession) RequestNoRenew(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, error) {
+	return s.doRequest(ctx, method, rawURL, headers, body)
+}
+
+// RenewFor silently renews the site session for rawURL from the saved
+// jAccount credential. A recent successful renewal counts as success.
+func (s *CampusSession) RenewFor(ctx context.Context, rawURL string) error {
+	err := s.renew(ctx, rawURL, s.renewEpoch.Load())
+	if errors.Is(err, errRenewCooldown) {
+		return nil
+	}
+	return err
+}
+
 const renewCooldown = 45 * time.Second
 
+var (
+	errRenewCooldown = errors.New("续期冷却中")
+	errRenewBackoff  = errors.New("续期失败退避中")
+)
+
 // renew 用已保存的 jAccount Cookie 走一遍站点 SSO，换回新的站点会话。
-func (s *CampusSession) renew(ctx context.Context, rawURL string) error {
-	if !s.Connected() {
+// Concurrent callers singleflight on renewMu; a caller whose request started
+// before the last successful renewal (epoch mismatch) reuses that renewal
+// instead of starting another. Only successes consume the cooldown;
+// failures back off briefly so a transient outage does not lock renewal out
+// for the full cooldown, and network failures never clear the login.
+func (s *CampusSession) renew(ctx context.Context, rawURL string, epoch uint64) error {
+	if !s.hasJAAuthNow() {
 		return errors.New("缺少 jAccount 登录态")
 	}
-	s.mu.Lock()
-	if time.Since(s.lastRenew) < renewCooldown {
-		s.mu.Unlock()
-		return errors.New("续期冷却中")
+	s.renewMu.Lock()
+	defer s.renewMu.Unlock()
+	if epoch != s.renewEpoch.Load() {
+		return nil
 	}
-	s.lastRenew = time.Now()
-	s.mu.Unlock()
+	now := time.Now()
+	if !s.lastRenewSuccess.IsZero() && now.Sub(s.lastRenewSuccess) < renewCooldown {
+		return errRenewCooldown
+	}
+	if now.Before(s.renewRetryAfter) {
+		return errRenewBackoff
+	}
+	if err := s.renewLocked(ctx, rawURL); err != nil {
+		s.renewFailures++
+		backoff := 10 * time.Second << min(s.renewFailures-1, 3)
+		s.renewRetryAfter = time.Now().Add(backoff)
+		return err
+	}
+	s.lastRenewSuccess = time.Now()
+	s.renewFailures = 0
+	s.renewRetryAfter = time.Time{}
+	s.renewEpoch.Add(1)
+	return nil
+}
 
+func (s *CampusSession) renewLocked(ctx context.Context, rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return err
@@ -464,34 +716,72 @@ func (s *CampusSession) renew(ctx context.Context, rawURL string) error {
 	timeoutCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
+	beforeSession := s.jsessionIDValue()
+	var finalURL string
+	var finalStatus int
+	var followErr error
 	if strings.Contains(host, "i.sjtu.edu.cn") {
 		// 教学网必须先打开登录页拿到会话，再走 /jaccountlogin 才会下发新的 JSESSIONID。
-		_ = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/student/index.html")
-		_ = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/jaccountlogin")
-		_ = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/student/index.html")
+		_, _, _ = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/student/index.html")
+		_, _, _ = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/jaccountlogin")
+		finalURL, finalStatus, followErr = s.follow(timeoutCtx, "https://i.sjtu.edu.cn/student/index.html")
 	} else {
-		_ = s.follow(timeoutCtx, parsed.Scheme+"://"+parsed.Host+"/")
+		finalURL, finalStatus, followErr = s.follow(timeoutCtx, parsed.Scheme+"://"+parsed.Host+"/")
 	}
-	if !s.Connected() {
-		return errors.New("续期后仍未取得完整会话")
+	if !s.hasJAAuthNow() {
+		return errors.New("续期后 jAccount 登录态已消失")
+	}
+	if final, parseErr := url.Parse(finalURL); parseErr == nil &&
+		strings.Contains(strings.ToLower(final.Hostname()), "jaccount.sjtu.edu.cn") {
+		return errors.New("jAccount 登录已失效，续期被重定向到登录页")
+	}
+	if strings.Contains(host, "i.sjtu.edu.cn") {
+		afterSession := s.jsessionIDValue()
+		if afterSession == "" {
+			return errors.New("续期后仍未取得教学网会话")
+		}
+		if afterSession != beforeSession && followErr == nil {
+			return nil
+		}
+		// Same session id: only trust it if the teaching site itself
+		// answers as logged in, not merely because a cookie still exists.
+		if _, probeErr := s.doRequest(timeoutCtx, http.MethodGet,
+			"https://i.sjtu.edu.cn/student/index.html",
+			map[string]string{"Referer": "https://i.sjtu.edu.cn/"}, ""); probeErr != nil {
+			return fmt.Errorf("续期后教学网验证未通过：%w", probeErr)
+		}
+		return nil
+	}
+	if followErr != nil {
+		return followErr
+	}
+	if finalStatus == http.StatusUnauthorized || finalStatus == http.StatusForbidden {
+		return errors.New("续期后站点仍拒绝访问")
 	}
 	return nil
 }
 
-func (s *CampusSession) follow(ctx context.Context, target string) error {
+// follow GETs target following redirects (cookies land in the session jar)
+// and reports where the chain ended, so renewal can tell a live SSO bounce
+// from being dumped on the jAccount login page.
+func (s *CampusSession) follow(ctx context.Context, target string) (string, int, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	request.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0")
 	request.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	response, err := s.redirectClient.Do(request)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 512<<10))
-	return nil
+	finalURL := target
+	if response.Request != nil && response.Request.URL != nil {
+		finalURL = response.Request.URL.String()
+	}
+	return finalURL, response.StatusCode, nil
 }
 
 func (s *CampusSession) doRequest(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, error) {
@@ -593,21 +883,92 @@ func (s *CampusSession) Login(ctx context.Context) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !hasCampusAuth(cookies) {
+	if !hasJAAuth(cookies) {
 		if s.logger != nil {
 			s.logger.Warn("campus login incomplete", "cookies", len(cookies))
 		}
-		return nil, errors.New("没有取得完整的教学网登录状态（缺少 JAAuthCookie 或 i.sjtu.edu.cn 的 JSESSIONID），请重新登录")
+		return nil, errors.New("没有取得完整的教学网登录状态（缺少 JAAuthCookie），请重新登录")
 	}
-	s.Replace(cookies)
+	// Verify the harvested cookies against the teaching site before they
+	// replace the saved session: a stale Edge profile can hand back dead
+	// cookies, and overwriting a working login with them is worse than
+	// failing this attempt. Only a definitive auth rejection blocks the
+	// replace; a network hiccup keeps the fresh login.
+	if verdict := verifyCandidateCookies(ctx, cookies); verdict == candidateAuthDead {
+		if s.logger != nil {
+			s.logger.Warn("campus login cookies rejected by teaching site")
+		}
+		return nil, errors.New("登录窗口返回的登录状态已被教学网拒绝（可能仍是旧账号缓存），已保留原登录状态，请重新登录")
+	} else if verdict == candidateInconclusive && s.logger != nil {
+		s.logger.Warn("campus login verification inconclusive, keeping fresh cookies")
+	}
+	if err := s.Replace(cookies); err != nil {
+		return nil, err
+	}
 	if s.logger != nil {
 		s.logger.Info("campus login completed", "cookies", len(cookies))
 	}
 	return s.Status(), nil
 }
 
-func (s *CampusSession) Logout() {
-	s.Clear()
+type candidateVerdict int
+
+const (
+	candidateOK candidateVerdict = iota
+	candidateAuthDead
+	candidateInconclusive
+)
+
+// verifyCandidateCookies probes the teaching site with candidate cookies in
+// a throwaway jar, without touching the saved session.
+func verifyCandidateCookies(ctx context.Context, cookies []cookieRecord) candidateVerdict {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return candidateInconclusive
+	}
+	for _, cookie := range cookies {
+		host := cookieHost(cookie.Domain)
+		if host == "" {
+			continue
+		}
+		target := &url.URL{Scheme: "https", Host: host, Path: "/"}
+		jar.SetCookies(target, []*http.Cookie{{
+			Name: cookie.Name, Value: cookie.Value, Path: "/",
+			Domain: cookie.Domain, Secure: cookie.Secure, HttpOnly: cookie.HttpOnly,
+		}})
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(probeCtx, http.MethodGet,
+		"https://i.sjtu.edu.cn/student/index.html", nil)
+	if err != nil {
+		return candidateInconclusive
+	}
+	request.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36 Edg/155.0.0.0")
+	request.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	client := &http.Client{Jar: jar, Timeout: 20 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return candidateInconclusive
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 256<<10))
+	if response.Request != nil && response.Request.URL != nil &&
+		strings.Contains(strings.ToLower(response.Request.URL.Hostname()), "jaccount.sjtu.edu.cn") {
+		return candidateAuthDead
+	}
+	switch {
+	case response.StatusCode == http.StatusOK:
+		return candidateOK
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		return candidateAuthDead
+	default:
+		return candidateInconclusive
+	}
+}
+
+func (s *CampusSession) Logout() error {
+	return s.Clear()
 }
 
 func (s *CampusSession) Register(router *Router) {
@@ -625,8 +986,8 @@ func (s *CampusSession) Register(router *Router) {
 		return s.Login(ctx)
 	})
 	router.Handle("campus.logout", func([]json.RawMessage) (any, error) {
-		s.Logout()
-		return s.Status(), nil
+		err := s.Logout()
+		return s.Status(), err
 	})
 	router.Handle("campus.importCookies", func(args []json.RawMessage) (any, error) {
 		text, err := DecodeArg[string](args, 0)

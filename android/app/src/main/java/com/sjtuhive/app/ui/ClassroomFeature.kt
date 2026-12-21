@@ -455,17 +455,26 @@ fun ClassroomScreen(context: android.content.Context, onClose: () -> Unit) {
                             }
                             view.evaluateJavascript(VIDEO_JWT_JS) { raw ->
                                 val token = raw.orEmpty().trim().trim('"')
-                                if (token.isNotEmpty() && token != "null") {
-                                    api.saveJwt(token)
-                                    Toast.makeText(context, "已获取课堂视频凭证", Toast.LENGTH_SHORT).show()
-                                } else {
+                                if (token.isEmpty() || token == "null") {
+                                    // 没拿到凭证就留在登录窗口，不要关掉假装完成。
                                     Toast.makeText(
                                         context,
                                         "未获取到凭证，请先在页面内完成登录",
                                         Toast.LENGTH_LONG,
                                     ).show()
+                                    return@evaluateJavascript
                                 }
-                                HiveSession.refreshFromWebView(context)
+                                val saved = runCatching { api.saveJwt(token) }
+                                if (saved.isFailure) {
+                                    Toast.makeText(
+                                        context,
+                                        saved.exceptionOrNull()?.message ?: "凭证保存失败",
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                    return@evaluateJavascript
+                                }
+                                Toast.makeText(context, "已获取课堂视频凭证", Toast.LENGTH_SHORT).show()
+                                runCatching { HiveSession.refreshFromWebView(context) }
                                 showLogin = false
                                 reload++
                             }

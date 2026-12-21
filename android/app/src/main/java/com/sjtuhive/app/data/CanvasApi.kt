@@ -82,35 +82,55 @@ class CanvasApi(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("hive_canvas", Context.MODE_PRIVATE)
 
-    fun token(): String = prefs.getString("token", "").orEmpty()
+    fun token(): String = SecureStore.decryptPref(context, prefs.getString("token", "").orEmpty())
 
     fun usable(): Boolean {
         if (token().isNotEmpty()) return true
-        val bucket = HiveSession.store(context)["jaccount.sjtu.edu.cn"].orEmpty()
-        return bucket.keys.any { it.equals("JAAuthCookie", ignoreCase = true) }
+        return hasAuthTicket(HiveSession.store(context))
     }
 
-    private var sessionReady = false
+    private var sessionReadyAt = 0L
 
     private suspend fun ensureSession() {
-        if (sessionReady) return
+        // 会话就绪标记带 TTL 定期复检，旧实现一旦为 true 永不复检，
+        // 服务端会话过期后还一直以为就绪、靠接口 401 兜底。
+        if (System.currentTimeMillis() - sessionReadyAt < SESSION_TTL_MS) return
+        if (probeSession()) {
+            sessionReadyAt = System.currentTimeMillis()
+            return
+        }
+        // oc 会话过期不等于 jAccount 未登录：票据还在时先静默走一次 SSO 换新会话再探活，
+        // 只有续期后仍落登录页才报未登录。旧实现探活只看状态码、靠接口 401 触发续期；
+        // 加了落点判定后若直接抛错，就会把“可静默续期”误报成“请先登录”。
+        sessionReadyAt = 0L
+        if (hasAuthTicket(HiveSession.store(context))) {
+            runCatching { CampusSession.refresh(context, "oc.sjtu.edu.cn") }
+            if (probeSession()) {
+                sessionReadyAt = System.currentTimeMillis()
+                return
+            }
+        }
+        throw CampusAuthException("请先在设置中登录 jAccount")
+    }
+
+    private suspend fun probeSession(): Boolean {
         val result = HiveHttp.raw(
             context,
             "https://oc.sjtu.edu.cn/login/openid_connect",
             "https://oc.sjtu.edu.cn/",
         )
-        if (result.code !in 200..299) {
-            throw CampusAuthException("请先在设置中登录 jAccount")
-        }
-        sessionReady = true
+        // 跟随重定向后落到登录页也会返回 200，必须看最终落点，不能只看状态码。
+        return canvasSessionProbeSucceeded(result.code, result.url)
     }
 
     fun saveToken(value: String) {
-        prefs.edit().putString("token", value.trim()).apply()
+        prefs.edit()
+            .putString("token", SecureStore.encryptPref(context, value.trim()))
+            .commit()
     }
 
     fun clearToken() {
-        prefs.edit().remove("token").apply()
+        prefs.edit().remove("token").commit()
     }
 
     /** 冷启动先读磁盘快照，随后页面会刷新覆盖。 */
@@ -207,7 +227,7 @@ class CanvasApi(private val context: Context) {
                 if (attempt > 0 || token().isNotEmpty()) {
                     throw CampusAuthException("Canvas 登录已失效，请重新登录后再试")
                 }
-                sessionReady = false
+                sessionReadyAt = 0L
                 runCatching { CampusSession.refresh(context, "oc.sjtu.edu.cn") }
                 ensureSession()
             }
@@ -434,13 +454,21 @@ class CanvasApi(private val context: Context) {
         )
         if (result.code == 404) throw CanvasAccessException("Canvas 资源不存在或无访问权限")
         if (result.code == 401 || result.code == 403) {
+            // 用 API Token 时 401/403 是 token/权限问题，刷 jAccount 会话没有意义。
+            if (current.isNotEmpty()) {
+                if (result.code == 403) {
+                    throw CanvasAccessException("没有访问权限（课程可能未开放该内容）")
+                }
+                throw CampusAuthException("Canvas Token 已失效，请在设置中更新")
+            }
             // Canvas 会话过期但 jAccount 仍有效时，静默走一次 SSO 换新会话再试一次；
             // 只有重试仍然失败才报登录失效，避免「无内容/会话过期」被误报成未登录。
-            sessionReady = false
-            val renewed = runCatching { CampusSession.refresh(context, "oc.sjtu.edu.cn") }.getOrDefault(false)
-            ensureSession()
+            sessionReadyAt = 0L
+            runCatching { CampusSession.refresh(context, "oc.sjtu.edu.cn") }
+            // 以探活结果为准：续期的落点判定可能假阴性，探活通过就该重试。
+            val sessionOk = runCatching { ensureSession() }.isSuccess
             val fresh = token()
-            if (renewed || fresh.isNotEmpty()) {
+            if (sessionOk || fresh.isNotEmpty()) {
                 val retry = HiveHttp.raw(
                     context,
                     "$BASE$path",
@@ -467,6 +495,7 @@ class CanvasApi(private val context: Context) {
     }
 
     companion object {
+        private const val SESSION_TTL_MS = 10 * 60 * 1000L
         private const val BASE = "https://oc.sjtu.edu.cn/api/v1"
         private val downloadClient = OkHttpClient.Builder().followRedirects(true).build()
     }

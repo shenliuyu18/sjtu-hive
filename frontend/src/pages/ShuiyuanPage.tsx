@@ -329,6 +329,7 @@ export function ShuiyuanPage() {
   }, [params.shuiyuanTopicId]);
 
   const startAuth = async () => {
+    if (startingAuth) return;
     setStartingAuth(true);
     try {
       const result = await call<{ url: string }>('shuiyuan.startAuth');
@@ -344,7 +345,7 @@ export function ShuiyuanPage() {
   };
 
   const bind = async () => {
-    if (!payload.trim()) return;
+    if (binding || !payload.trim()) return;
     setBinding(true);
     try {
       const value = await call<ShuiyuanState>('shuiyuan.bind', payload);

@@ -23,7 +23,7 @@ import {
   Users,
   Wifi,
 } from 'lucide-react';
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { toast } from 'sonner';
 import { call, on } from '@/lib/bridge';
 import { formatBytes } from '@/lib/format';
@@ -162,6 +162,11 @@ export function Settings() {
   const [mailOpen, setMailOpen] = useState(false);
   const [campusOpen, setCampusOpen] = useState(false);
   const [cookieText, setCookieText] = useState('');
+  // 登录 busy 守卫：state 管按钮 disabled，ref 管同 tick 双击（disabled 要等重渲染）。
+  const [campusBusy, setCampusBusy] = useState(false);
+  const [courseBusy, setCourseBusy] = useState(false);
+  const campusBusyRef = useRef(false);
+  const courseBusyRef = useRef(false);
   const [termsOpen, setTermsOpen] = useState<'terms' | 'privacy' | null>(null);
   const [updateInfo, setUpdateInfo] = useState<{
     available: boolean;
@@ -389,10 +394,13 @@ export function Settings() {
   };
 
   const saveCourse = async () => {
+    if (courseBusyRef.current) return;
     if (!courseEmail.trim() || !coursePassword) {
       toast.error('请填写选课社区邮箱与密码');
       return;
     }
+    courseBusyRef.current = true;
+    setCourseBusy(true);
     try {
       await toast
         .promise(call('course.login', courseEmail.trim(), coursePassword), {
@@ -406,6 +414,9 @@ export function Settings() {
       refreshAccounts();
     } catch {
       // toast already shown
+    } finally {
+      courseBusyRef.current = false;
+      setCourseBusy(false);
     }
   };
 
@@ -437,6 +448,9 @@ export function Settings() {
   };
 
   const loginCampus = async () => {
+    if (campusBusyRef.current) return;
+    campusBusyRef.current = true;
+    setCampusBusy(true);
     try {
       await toast
         .promise(call('campus.login'), {
@@ -449,11 +463,17 @@ export function Settings() {
       refreshAccounts();
     } catch {
       // toast already shown
+    } finally {
+      campusBusyRef.current = false;
+      setCampusBusy(false);
     }
   };
 
   const importCookies = async () => {
-    if (!cookieText.trim()) return;
+    // 与教学网登录共用守卫：两条路径都会写校园会话，不能并发。
+    if (campusBusyRef.current || !cookieText.trim()) return;
+    campusBusyRef.current = true;
+    setCampusBusy(true);
     try {
       await toast
         .promise(call('campus.importCookies', cookieText.trim()), {
@@ -467,6 +487,9 @@ export function Settings() {
       refreshAccounts();
     } catch {
       // toast already shown
+    } finally {
+      campusBusyRef.current = false;
+      setCampusBusy(false);
     }
   };
 
@@ -1277,9 +1300,9 @@ export function Settings() {
               <Button
                 variant="primary"
                 onClick={() => void saveCourse()}
-                disabled={!courseEmail.trim() || !coursePassword}
+                disabled={courseBusy || !courseEmail.trim() || !coursePassword}
               >
-                登录
+                {courseBusy ? '正在登录…' : '登录'}
               </Button>
             </>
           }
@@ -1405,8 +1428,8 @@ export function Settings() {
               <Button variant="ghost" onClick={() => setCampusOpen(false)}>
                 取消
               </Button>
-              <Button variant="primary" onClick={() => void loginCampus()}>
-                <Wifi className="size-4" /> 打开登录窗口
+              <Button variant="primary" onClick={() => void loginCampus()} disabled={campusBusy}>
+                <Wifi className="size-4" /> {campusBusy ? '等待登录完成…' : '打开登录窗口'}
               </Button>
             </>
           }
@@ -1429,7 +1452,11 @@ export function Settings() {
               placeholder="JAAuthCookie=...; JSESSIONID=..."
             />
             <div className="mt-2 flex justify-end">
-              <Button size="sm" onClick={() => void importCookies()} disabled={!cookieText.trim()}>
+              <Button
+                size="sm"
+                onClick={() => void importCookies()}
+                disabled={campusBusy || !cookieText.trim()}
+              >
                 保存 Cookie
               </Button>
             </div>

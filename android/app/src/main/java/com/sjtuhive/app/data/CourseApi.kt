@@ -60,6 +60,7 @@ class CourseApi(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
         .build()
 
     fun loggedIn(): Boolean = loadCookie().isNotEmpty()
@@ -246,9 +247,13 @@ class CourseApi(private val context: Context) {
         client.newCall(request).execute().use { response ->
             val text = response.body?.string().orEmpty()
             updateCookies(response)
-            if (response.code == 401 || response.code == 403) {
+            if (response.code == 401) {
                 clearCookie()
                 throw CourseAuthException("选课社区登录已失效，请重新登录")
+            }
+            if (response.code == 403) {
+                // 403 是权限问题，不删登录态。
+                throw CourseAuthException("没有访问权限（HTTP 403）")
             }
             if (!response.isSuccessful) throw CourseAuthException(errorMessage(text, "选课社区返回 HTTP ${response.code}"))
             return runCatching { JSONObject(text) }.getOrElse { JSONArray(text) }
@@ -283,13 +288,25 @@ class CourseApi(private val context: Context) {
                 json.keys().asSequence().forEach { key -> cookies[key] = json.optString(key) }
             }
         }
-        response.headers("Set-Cookie").forEach { raw ->
+        val now = System.currentTimeMillis()
+        val rawCookies = response.headers("Set-Cookie").mapNotNull { raw ->
             val pair = raw.substringBefore(';')
             val name = pair.substringBefore('=').trim()
+            if (name.isEmpty()) return@mapNotNull null
             val value = pair.substringAfter('=', "").trim()
-            if (name.isNotEmpty() && value.isNotEmpty()) cookies[name] = value
+            val attrs = raw.substringAfter(';', "").lowercase()
+            val expired = attrs.contains("max-age=0") || attrs.contains("max-age=-")
+            RawCookie(
+                name = name,
+                value = value,
+                expiresAtMs = if (expired) 0L else Long.MAX_VALUE,
+            )
         }
-        if (cookies.isNotEmpty()) {
+        // 带删除语义：空值/过期 cookie 要真正删掉，而不是只合并。
+        applySetCookies(cookies, rawCookies, now)
+        if (cookies.isEmpty()) {
+            clearCookie()
+        } else {
             val json = JSONObject()
             cookies.forEach { (key, value) -> json.put(key, value) }
             saveJson(json.toString())
@@ -310,11 +327,11 @@ class CourseApi(private val context: Context) {
     }
 
     private fun saveJson(value: String) {
-        prefs.edit().putString("cookie", SecureStore.encrypt(context, value)).apply()
+        prefs.edit().putString("cookie", SecureStore.encrypt(context, value)).commit()
     }
 
     private fun clearCookie() {
-        prefs.edit().remove("cookie").apply()
+        prefs.edit().remove("cookie").commit()
     }
 
     private fun errorMessage(text: String, fallback: String): String {

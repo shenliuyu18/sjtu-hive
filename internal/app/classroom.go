@@ -89,9 +89,14 @@ type Classroom struct {
 	streams     map[int64]classroomStreamEntry
 	transcripts map[int64]classroomTranscriptEntry
 
-	tokenMu    sync.Mutex
-	jwt        string
-	refreshing bool
+	tokenMu sync.Mutex
+	jwt     string
+	jwtGen  uint64
+	// loginMu singleflights JWT refresh: concurrent callers wait for the
+	// in-flight login and reuse its result instead of failing outright.
+	loginMu          sync.Mutex
+	lastLoginFailAt  time.Time
+	lastLoginFailGen uint64
 
 	downloadMu sync.Mutex
 	downloads  map[string]*classroomDownloadTask
@@ -117,12 +122,20 @@ type videoEnvelope struct {
 func (c *Classroom) token() string {
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
+	// The JWT belongs to whoever was logged into campus when it was
+	// issued; an identity change must not keep serving the old account.
+	if c.campus != nil && c.jwtGen != c.campus.Generation() {
+		return ""
+	}
 	return c.jwt
 }
 
 func (c *Classroom) setToken(token string) {
 	c.tokenMu.Lock()
 	c.jwt = token
+	if c.campus != nil {
+		c.jwtGen = c.campus.Generation()
+	}
 	c.tokenMu.Unlock()
 }
 
@@ -151,9 +164,14 @@ func (c *Classroom) requestOnce(ctx context.Context, path string) ([]byte, error
 }
 
 func (c *Classroom) request(ctx context.Context, path string) ([]byte, error) {
+	stale := c.token()
 	data, err := c.requestOnce(ctx, path)
 	if err == nil {
-		return data, nil
+		if _, unwrapErr := unwrapVideo(data); !errors.Is(unwrapErr, ErrClassroomAuth) {
+			return data, nil
+		}
+		// HTTP 200 with an auth-failed envelope: same recovery as a 401.
+		err = ErrClassroomAuth
 	}
 	if errors.Is(err, ErrCampusTransient) {
 		time.Sleep(250 * time.Millisecond)
@@ -167,28 +185,27 @@ func (c *Classroom) request(ctx context.Context, path string) ([]byte, error) {
 		return nil, err
 	}
 	// The site's own JWT expired: exchange a fresh one through jAccount SSO.
-	if loginErr := c.loginVideo(ctx); loginErr != nil {
+	if loginErr := c.loginVideo(ctx, stale); loginErr != nil {
 		return nil, ErrClassroomAuth
 	}
 	return c.requestOnce(ctx, path)
 }
 
 // loginVideo completes the site's CAS/OAuth exchange with the campus jAccount
-// cookies and stores the JWT that the classroom API expects.
-func (c *Classroom) loginVideo(ctx context.Context) error {
-	c.tokenMu.Lock()
-	if c.refreshing {
-		c.tokenMu.Unlock()
+// cookies and stores the JWT that the classroom API expects. Concurrent
+// callers wait on loginMu and reuse the refreshed token (identified by
+// stale, the token their failed request used) instead of failing.
+func (c *Classroom) loginVideo(ctx context.Context, stale string) error {
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	if current := c.token(); current != "" && current != stale {
+		return nil
+	}
+	if !c.campus.Connected() {
 		return ErrClassroomAuth
 	}
-	c.refreshing = true
-	c.tokenMu.Unlock()
-	defer func() {
-		c.tokenMu.Lock()
-		c.refreshing = false
-		c.tokenMu.Unlock()
-	}()
-	if !c.campus.Connected() {
+	gen := c.campus.Generation()
+	if c.lastLoginFailGen == gen && time.Since(c.lastLoginFailAt) < 10*time.Second {
 		return ErrClassroomAuth
 	}
 	detail := ""
@@ -204,10 +221,13 @@ func (c *Classroom) loginVideo(ctx context.Context) error {
 		token, err := c.exchangeVideoToken(ctx)
 		if err == nil {
 			c.setToken(token)
+			c.lastLoginFailAt = time.Time{}
 			return nil
 		}
 		detail = note + " token: " + err.Error()
 	}
+	c.lastLoginFailAt = time.Now()
+	c.lastLoginFailGen = gen
 	c.logVideoLogin("login failed", detail)
 	return ErrClassroomAuth
 }
@@ -320,10 +340,11 @@ func unwrapVideo(data []byte) (json.RawMessage, error) {
 }
 
 func (c *Classroom) checkLogin(ctx context.Context) error {
+	stale := c.token()
 	if err := c.checkLoginOnce(ctx); err == nil {
 		return nil
 	}
-	if err := c.loginVideo(ctx); err != nil {
+	if err := c.loginVideo(ctx, stale); err != nil {
 		return err
 	}
 	return c.checkLoginOnce(ctx)

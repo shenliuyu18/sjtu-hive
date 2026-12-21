@@ -27,10 +27,16 @@ class ClassroomApi(private val context: Context) {
     private val prefs = context.getSharedPreferences("hive_classroom", Context.MODE_PRIVATE)
     private val progressPrefs = context.getSharedPreferences("hive_classroom_progress", Context.MODE_PRIVATE)
 
-    fun jwt(): String = prefs.getString("jwt", "").orEmpty()
+    fun jwt(): String = SecureStore.decryptPref(context, prefs.getString("jwt", "").orEmpty())
 
     fun saveJwt(value: String) {
-        prefs.edit().putString("jwt", value.trim()).apply()
+        prefs.edit()
+            .putString("jwt", SecureStore.encryptPref(context, value.trim()))
+            .commit()
+    }
+
+    fun clearJwt() {
+        prefs.edit().remove("jwt").commit()
     }
 
     private fun headers(): Map<String, String> = buildMap {
@@ -50,7 +56,7 @@ class ClassroomApi(private val context: Context) {
 
     /** 只检查登录状态，不抛列表错误。 */
     suspend fun connected(): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
+        try {
             val result = HiveHttp.raw(
                 context,
                 ME,
@@ -60,7 +66,11 @@ class ClassroomApi(private val context: Context) {
             val root = JSONObject(result.body)
             val code = root.opt("code")?.toString()?.trim('"') ?: ""
             code == "0" && root.optJSONObject("result")?.has("user") == true
-        }.getOrDefault(false)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
+        }
     }
 
     suspend fun courses(): List<VideoCourse> = withContext(Dispatchers.IO) {
@@ -211,9 +221,13 @@ class ClassroomApi(private val context: Context) {
                 HOME,
                 headers = headers(),
             )
-        } catch (error: Exception) {
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            // 取消不是登录失效，绝不能包装成 auth 异常误导上层续期/重登。
+            throw error
+        } catch (error: CampusAuthException) {
             throw CampusAuthException("需要登录交大视频：${error.message}")
         }
+        // 网络错误/403 权限等原样抛出，不冒充登录失效。
     }
 
     private fun unwrap(body: String): Any {

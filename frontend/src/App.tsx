@@ -1,5 +1,5 @@
 import { GraduationCap } from 'lucide-react';
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { Toaster, toast } from 'sonner';
 import { CommandPalette } from '@/components/CommandPalette';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
@@ -13,7 +13,7 @@ import { Dashboard } from '@/pages/Dashboard';
 import { useApp } from '@/stores/app';
 import { useSettings } from '@/stores/settings';
 import { useNotifications } from '@/stores/notifications';
-import { call } from '@/lib/bridge';
+import { call, isMockMode, on } from '@/lib/bridge';
 
 // 首屏只加载概览；其余页面按需分包，避免启动时解析全部依赖。
 const CanvasPage = lazy(() => import('@/pages/CanvasPage').then((m) => ({ default: m.CanvasPage })));
@@ -90,6 +90,47 @@ export default function App() {
   const isMac = useSettings((state) => state.info?.platform === 'darwin');
   const error = useSettings((state) => state.error);
   const unreadNotifications = useNotifications((state) => state.unread);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [retryingSettings, setRetryingSettings] = useState(false);
+  const lastAuthNoticeAt = useRef(0);
+
+  // 登录失效统一提示：bridge 广播 auth.expired，这里显示带「去登录」的横幅；
+  // 任一登录通道成功后广播 auth.restored，横幅自动消失。
+  useEffect(() => {
+    const offExpired = on('auth.expired', (payload) => {
+      const now = Date.now();
+      if (now - lastAuthNoticeAt.current < 15_000) return;
+      lastAuthNoticeAt.current = now;
+      const message =
+        payload && typeof payload === 'object' && 'message' in payload
+          ? String((payload as { message?: unknown }).message ?? '')
+          : '';
+      setAuthNotice(message || '登录已失效，请重新登录后重试。');
+    });
+    const offRestored = on('auth.restored', () => setAuthNotice(null));
+    return () => {
+      offExpired();
+      offRestored();
+    };
+  }, []);
+
+  const retrySettings = async () => {
+    if (retryingSettings) return;
+    setRetryingSettings(true);
+    try {
+      await useSettings.getState().load(true);
+      const settings = useSettings.getState();
+      if (!settings.error) {
+        useApp.setState({
+          sidebarCollapsed: settings.state.sidebarCollapsed,
+          onboardingOpen: !settings.state.onboardingCompleted,
+        });
+        toast.success('设置已重新读取');
+      }
+    } finally {
+      setRetryingSettings(false);
+    }
+  };
 
   useEffect(() => {
     void useApp.getState().init();
@@ -177,16 +218,55 @@ export default function App() {
           <div className="flex min-h-0 flex-1">
             <Sidebar badges={{ notifications: unreadNotifications }} />
             <main className="relative min-w-0 flex-1 overflow-hidden bg-bg">
+              {isMockMode() ? (
+                <div className="mx-4 mt-4 rounded-lg border border-warning/30 bg-warning/10 px-4 py-2 text-xs text-warning">
+                  浏览器演示模式：以下为 mock 演示数据，未连接本机后端，登录状态不代表真实账号。
+                </div>
+              ) : null}
+              {authNotice ? (
+                <div className="mx-4 mt-4 flex items-center justify-between gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-xs text-warning">
+                  <span>登录已失效，请重新登录后重试。{authNotice}</span>
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthNotice(null);
+                        useApp.getState().navigate('settings', { settingsSection: 'accounts' });
+                      }}
+                      className="rounded-md border border-warning/40 px-2 py-1 font-medium hover:bg-warning/10"
+                    >
+                      去登录
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAuthNotice(null)}
+                      className="rounded-md border border-warning/40 px-2 py-1 font-medium hover:bg-warning/10"
+                    >
+                      关闭
+                    </button>
+                  </span>
+                </div>
+              ) : null}
               {error ? (
                 <div className="m-4 flex items-center justify-between gap-3 rounded-lg border border-danger/30 bg-danger/10 px-4 py-3 text-xs text-danger">
                   <span>{error}</span>
-                  <button
-                    type="button"
-                    onClick={() => window.location.reload()}
-                    className="shrink-0 rounded-md border border-danger/40 px-2 py-1 font-medium hover:bg-danger/10"
-                  >
-                    重新加载
-                  </button>
+                  <span className="flex shrink-0 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void retrySettings()}
+                      disabled={retryingSettings}
+                      className="rounded-md border border-danger/40 px-2 py-1 font-medium hover:bg-danger/10 disabled:opacity-50"
+                    >
+                      {retryingSettings ? '正在重试…' : '重试读取设置'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="rounded-md border border-danger/40 px-2 py-1 font-medium hover:bg-danger/10"
+                    >
+                      重新加载
+                    </button>
+                  </span>
                 </div>
               ) : null}
               <div key={view} className="h-full">

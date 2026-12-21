@@ -207,3 +207,7 @@ func edgeLogin(ctx context.Context, logger *slog.Logger, progress func(string)) 
 		}
 	}
 }
+
+func edgeProfileDir() (string, error) {
+	return ensureBrowserProfile()
+}

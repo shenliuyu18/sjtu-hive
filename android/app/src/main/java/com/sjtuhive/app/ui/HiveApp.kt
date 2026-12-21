@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -77,6 +78,7 @@ import com.sjtuhive.app.data.CampusSession
 import com.sjtuhive.app.data.HiveCacheManager
 import com.sjtuhive.app.data.HiveBackgroundSync
 import com.sjtuhive.app.data.HiveNotifications
+import com.sjtuhive.app.data.HiveHttp
 import com.sjtuhive.app.data.HiveSession
 import com.sjtuhive.app.data.HiveThemePrefs
 import com.sjtuhive.app.data.HiveTestFeatures
@@ -351,7 +353,27 @@ private fun HiveShell(
     val tabs = remember(servicesEnabled) {
         allTabs.filter { it.id != HiveTabId.Services || servicesEnabled }
     }
-    var loggedIn by remember { mutableStateOf(HiveSession.isLoggedIn(context)) }
+    // 登录态是全局状态（HiveSession.loggedInFlow），登录/登出/票据失效统一更新，
+    // 不再由本页手动维护一份、各模块看到不一致的状态。
+    remember { HiveSession.isLoggedIn(context) }
+    val loggedIn by HiveSession.loggedInFlow.collectAsState()
+    val needsLogin by CampusSession.needsLogin.collectAsState()
+    var sessionVersion by remember { mutableIntStateOf(0) }
+    var previousLoggedIn by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(loggedIn) {
+        val previous = previousLoggedIn
+        if (previous != null && previous != loggedIn) sessionVersion++
+        previousLoggedIn = loggedIn
+    }
+    LaunchedEffect(needsLogin) {
+        if (needsLogin) {
+            android.widget.Toast.makeText(
+                context,
+                "登录已失效，请重新登录 jAccount",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
 
     // WebView 体系初始化完成前读不到 WebView 的 Cookie；回到前台时再用它校准登录态，
     // 避免会话其实还在、界面却显示“未登录”。
@@ -360,8 +382,7 @@ private fun HiveShell(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                HiveSession.refreshFromWebView(context)
-                loggedIn = HiveSession.isLoggedIn(context)
+                runCatching { HiveSession.refreshFromWebView(context) }
                 sessionScope.launch { CampusSession.refreshAll(context) }
             }
         }
@@ -369,12 +390,8 @@ private fun HiveShell(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(Unit) {
-        delay(1500)
-        HiveSession.refreshFromWebView(context)
-        loggedIn = HiveSession.isLoggedIn(context)
-        // 启动时把所有主要在用的站点会话先续一遍，避免闲置过期后各模块各自报失效。
-        CampusSession.refreshAll(context)
-        loggedIn = HiveSession.isLoggedIn(context)
+        // 冷启动续期只由隐藏 WebView attach 后触发一次（见下），这里不再重复触发；
+        // refreshAll 本身也有 tryLock + 节流，多路调用不会重复跑五站。
         delay(3000)
         runCatching { UpdateApi(context).check() }
             .getOrNull()
@@ -408,7 +425,6 @@ private fun HiveShell(
         HiveBackgroundSync.schedule(context)
     }
     var loginTarget by remember { mutableStateOf<LoginTarget?>(null) }
-    var sessionVersion by remember { mutableIntStateOf(0) }
     var showShuiyuan by remember { mutableStateOf(false) }
     var showCanvas by remember { mutableStateOf(false) }
     var showEmail by remember { mutableStateOf(false) }
@@ -501,6 +517,11 @@ private fun HiveShell(
         WebView(context).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            // 与可见登录窗口、OkHttp 用同一 UA，避免站点按 UA 区分会话；
+            // SSO 跳转链需要第三方 cookie。
+            settings.userAgentString = HiveHttp.USER_AGENT
+            android.webkit.CookieManager.getInstance().setAcceptCookie(true)
+            android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
         }
     }
     DisposableEffect(sessionView) {
@@ -585,7 +606,7 @@ private fun HiveShell(
                         context = context,
                         loggedIn = loggedIn,
                         onLogin = { loginTarget = CalendarLogin },
-                        onLogout = { loggedIn = false },
+                        onLogout = { },
                         themeMode = themeMode,
                         accentId = accentId,
                         customHue = customHue,
@@ -728,9 +749,18 @@ private fun HiveShell(
                 ) {
                     Button(
                         onClick = {
-                            HiveSession.refreshFromWebView(context)
-                            loggedIn = HiveSession.isLoggedIn(context)
-                            sessionVersion++
+                            runCatching { HiveSession.refreshFromWebView(context) }
+                            // 登录完成必须校验：没拿到非空 jAccount 票据就留在窗口里，
+                            // 不要假装登录成功后各模块再逐个报错。
+                            if (!HiveSession.isLoggedIn(context)) {
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "登录未完成：请在页面内完成 jAccount 登录（含二次验证）后再点完成",
+                                    android.widget.Toast.LENGTH_LONG,
+                                ).show()
+                                return@Button
+                            }
+                            CampusSession.clearNeedsLogin()
                             loginTarget = null
                             // 首次登录完成后把各站点会话一次备好，避免刚进页面就报失效。
                             sessionScope.launch { CampusSession.refreshAll(context, force = true) }

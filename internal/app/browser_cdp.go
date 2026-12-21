@@ -203,3 +203,78 @@ func readEdgeCookies(client *cdpClient) ([]cookieRecord, error) {
 	}
 	return result, nil
 }
+
+// clearEdgeProfileCookies wipes the login browser profile's cookies (and web
+// storage for the campus origins) so logging out cannot be undone by the
+// next Edge login silently reusing the previous account. When the login
+// browser is still running it goes through CDP; otherwise the on-disk
+// cookie/storage files are removed directly.
+func clearEdgeProfileCookies() error {
+	profileDir, err := edgeProfileDir()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(profileDir); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if port, ok := runningEdgeDebugPort(profileDir); ok {
+		if err := clearCookiesViaCDP(port); err != nil {
+			return fmt.Errorf("登录窗口仍在运行且清理 Cookie 失败：%w", err)
+		}
+		return nil
+	}
+	var firstErr error
+	targets := []string{
+		filepath.Join(profileDir, "Default", "Network", "Cookies"),
+		filepath.Join(profileDir, "Default", "Network", "Cookies-journal"),
+		filepath.Join(profileDir, "Default", "Cookies"),
+		filepath.Join(profileDir, "Default", "Cookies-journal"),
+		filepath.Join(profileDir, "Default", "Local Storage"),
+		filepath.Join(profileDir, "Default", "Session Storage"),
+	}
+	for _, target := range targets {
+		if err := os.RemoveAll(target); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func runningEdgeDebugPort(profileDir string) (int, bool) {
+	for _, read := range []func(string) (int, bool){readEdgeDebugPort, readDevToolsActivePort} {
+		if port, ok := read(profileDir); ok {
+			if _, err := cdpBrowserURL(port); err == nil {
+				return port, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func clearCookiesViaCDP(port int) error {
+	wsURL, err := cdpBrowserURL(port)
+	if err != nil {
+		return err
+	}
+	dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+	conn, _, err := dialer.Dial(wsURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &cdpClient{conn: conn}
+	defer client.close()
+	if err := client.call("Storage.clearCookies", map[string]any{}, nil); err != nil {
+		return err
+	}
+	for _, origin := range []string{
+		"https://jaccount.sjtu.edu.cn",
+		"https://i.sjtu.edu.cn",
+		"https://share.dyweb.sjtu.cn",
+		"https://v.sjtu.edu.cn",
+	} {
+		_ = client.call("Storage.clearDataForOrigin", map[string]any{
+			"origin": origin, "storageTypes": "all",
+		}, nil)
+	}
+	return nil
+}

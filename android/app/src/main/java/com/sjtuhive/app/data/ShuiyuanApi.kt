@@ -117,8 +117,10 @@ class ShuiyuanApi(private val context: Context) {
 
     fun isConnected(): Boolean {
         val bucket = HiveSession.store(context)["shuiyuan.sjtu.edu.cn"].orEmpty()
-        // Discourse 匿名访问也会拿到 _forum_session，只有登录用户才有 _t。
-        return bucket.keys.any { it.equals("_t", ignoreCase = true) }
+        // Discourse 匿名访问也会拿到 _forum_session，只有登录用户才有非空 _t。
+        return bucket.entries.any { (name, value) ->
+            name.equals("_t", ignoreCase = true) && value.isNotBlank()
+        }
     }
 
     /** 用设置里的 jAccount 静默完成水源社区 SSO。 */
@@ -461,8 +463,9 @@ class ShuiyuanApi(private val context: Context) {
         withContext(Dispatchers.IO) {
             try {
                 HiveHttp.get(context, url, referer, acceptJson)
-            } catch (cause: IllegalStateException) {
-                if (cause.message?.contains("登录已失效") == true && ensureLogin()) {
+            } catch (cause: CampusAuthException) {
+                // 按异常类型判断登录失效，不再靠字符串匹配消息。
+                if (ensureLogin()) {
                     HiveHttp.get(context, url, referer, acceptJson)
                 } else {
                     throw cause

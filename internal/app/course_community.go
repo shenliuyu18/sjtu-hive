@@ -16,10 +16,11 @@ import (
 	"time"
 )
 
-const (
+const courseSecret = "course-session"
+
+var (
 	courseAPIBase = "https://course.sjtu.plus/api"
 	courseOrigin  = "https://course.sjtu.plus/"
-	courseSecret  = "course-session"
 )
 
 var errCourseAuth = errors.New("选课社区登录已失效，请重新登录")
@@ -168,6 +169,9 @@ type CourseCommunity struct {
 	jar    *cookiejar.Jar
 	client *http.Client
 	user   *CourseUser
+	// gen identifies the current session so a late 401 (or a late success
+	// save) from a previous login cannot clobber a newer one.
+	gen uint64
 }
 
 func NewCourseCommunity(secrets *SecretStore) *CourseCommunity {
@@ -188,6 +192,7 @@ func NewCourseCommunity(secrets *SecretStore) *CourseCommunity {
 }
 
 func (c *CourseCommunity) resetClient() {
+	c.gen++
 	jar, _ := cookiejar.New(nil)
 	c.jar = jar
 	c.client = &http.Client{
@@ -237,12 +242,24 @@ func (c *CourseCommunity) Login(ctx context.Context, email, password string) (Co
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.resetClient()
+	// Log in on a throwaway client first: a failed attempt (wrong
+	// password, network) must not destroy the existing session.
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Jar:     jar,
+		Timeout: 25 * time.Second,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			return nil
+		},
+	}
 
 	csrfRequest, _ := http.NewRequestWithContext(ctx, http.MethodGet, courseAPIBase+"/auth/csrf", nil)
 	csrfRequest.Header.Set("User-Agent", portalUserAgent)
 	csrfRequest.Header.Set("Accept", "application/json")
-	response, err := c.client.Do(csrfRequest)
+	response, err := client.Do(csrfRequest)
 	if err != nil {
 		return CourseUser{}, fmt.Errorf("连接选课社区失败：%w", err)
 	}
@@ -263,7 +280,7 @@ func (c *CourseCommunity) Login(ctx context.Context, email, password string) (Co
 	loginRequest.Header.Set("Origin", strings.TrimSuffix(courseOrigin, "/"))
 	loginRequest.Header.Set("Referer", courseOrigin+"login")
 	loginRequest.Header.Set("X-CSRF-Token", token)
-	response, err = c.client.Do(loginRequest)
+	response, err = client.Do(loginRequest)
 	if err != nil {
 		return CourseUser{}, fmt.Errorf("登录选课社区失败：%w", err)
 	}
@@ -276,6 +293,9 @@ func (c *CourseCommunity) Login(ctx context.Context, email, password string) (Co
 	if err := json.Unmarshal(body, &user); err != nil || user.ID == 0 {
 		return CourseUser{}, errors.New("选课社区返回了无法识别的登录结果")
 	}
+	c.gen++
+	c.jar = jar
+	c.client = client
 	c.user = &user
 	c.saveLocked()
 	return user, nil
@@ -299,7 +319,7 @@ func (c *CourseCommunity) do(ctx context.Context, method, path string, body any)
 	c.mu.Lock()
 	client := c.client
 	user := c.user
-	jar := c.jar
+	gen := c.gen
 	c.mu.Unlock()
 	if user == nil {
 		return nil, errCourseAuth
@@ -326,18 +346,28 @@ func (c *CourseCommunity) do(ctx context.Context, method, path string, body any)
 	}
 	data, _ := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	_ = response.Body.Close()
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+	if response.StatusCode == http.StatusUnauthorized {
+		// Confirmed session death: clear it, but only if this request's
+		// session is still the current one.
 		c.mu.Lock()
-		c.clearLocked()
+		if c.gen == gen {
+			c.clearLocked()
+		}
 		c.mu.Unlock()
 		return nil, errCourseAuth
+	}
+	if response.StatusCode == http.StatusForbidden {
+		// 403 can be WAF/CSRF/permission, not proof the session died;
+		// keep the saved login and surface the refusal.
+		return nil, errors.New(courseErrorMessage(data, "选课社区拒绝了请求（HTTP 403），登录状态已保留，请稍后重试"))
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, errors.New(courseErrorMessage(data, fmt.Sprintf("选课社区返回 HTTP %d", response.StatusCode)))
 	}
 	c.mu.Lock()
-	c.jar = jar
-	c.saveLocked()
+	if c.gen == gen {
+		c.saveLocked()
+	}
 	c.mu.Unlock()
 	return data, nil
 }

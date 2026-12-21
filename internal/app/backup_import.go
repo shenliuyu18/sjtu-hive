@@ -162,6 +162,9 @@ func (a *App) restoreBackupArchive(archivePath, label string) (map[string]any, e
 		if err := json.Unmarshal([]byte(secretsPayload), &values); err != nil {
 			return nil, errors.New("备份中的登录凭据格式不正确")
 		}
+		if a.campus != nil {
+			a.campus.PrepareExternalReplace()
+		}
 		if err := a.secrets.ReplaceAll(values, webdavSecret); err != nil {
 			return nil, fmt.Errorf("恢复登录凭据失败：%w", err)
 		}

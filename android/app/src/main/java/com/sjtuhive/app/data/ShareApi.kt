@@ -44,7 +44,10 @@ private class ShareOAuthJar : CookieJar {
         val current = store.getOrPut(url.host) { mutableListOf() }
         cookies.forEach { cookie ->
             current.removeAll { it.name == cookie.name }
-            current += cookie
+            // 空值/已过期是删除指令，不要再塞回去。
+            if (cookie.value.isNotBlank() && cookie.expiresAt > System.currentTimeMillis()) {
+                current += cookie
+            }
         }
     }
 
@@ -57,6 +60,7 @@ class ShareApi(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
         .build()
     private val oauthJar = ShareOAuthJar()
     private val oauthClient = OkHttpClient.Builder()
@@ -65,6 +69,7 @@ class ShareApi(private val context: Context) {
         .cookieJar(oauthJar)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
         .build()
 
     fun token(): String = SecureStore.decrypt(context, prefs.getString("token", "").orEmpty())
@@ -72,11 +77,11 @@ class ShareApi(private val context: Context) {
     fun loggedIn(): Boolean = token().isNotEmpty()
 
     fun saveToken(value: String) {
-        prefs.edit().putString("token", SecureStore.encrypt(context, value.trim())).apply()
+        prefs.edit().putString("token", SecureStore.encrypt(context, value.trim())).commit()
     }
 
     fun logout() {
-        prefs.edit().remove("token").apply()
+        prefs.edit().remove("token").commit()
     }
 
     /** 用设置里保存的 jAccount Cookie 走一次 OAuth，完全静默地拿到站点令牌。 */
@@ -137,7 +142,8 @@ class ShareApi(private val context: Context) {
                 if (current.toString().startsWith(callback)) {
                     code = current.queryParameter("code").orEmpty()
                     val returnedState = current.queryParameter("state")
-                    if (!returnedState.isNullOrBlank() && returnedState != state) {
+                    // state 必须非空且相等，空 state 不放行（防 CSRF/串话）。
+                    if (!oauthStateValid(state, returnedState)) {
                         throw IllegalStateException("jAccount 登录状态校验失败")
                     }
                     break
@@ -244,11 +250,16 @@ class ShareApi(private val context: Context) {
         target
     }
 
-    private fun get(path: String): Any = request(path, null, "GET")
+    private suspend fun get(path: String): Any = request(path, null, "GET")
 
-    private fun post(path: String, body: JSONObject): Any = request(path, body, "POST")
+    private suspend fun post(path: String, body: JSONObject): Any = request(path, body, "POST")
 
-    private fun request(path: String, body: JSONObject?, method: String): Any {
+    private suspend fun request(
+        path: String,
+        body: JSONObject?,
+        method: String,
+        retried: Boolean = false,
+    ): Any {
         val token = token()
         if (token.isEmpty()) throw ShareAuthException("传承交大登录已失效，请重新登录")
         val builder = Request.Builder()
@@ -264,6 +275,15 @@ class ShareApi(private val context: Context) {
         client.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (response.code == 401) {
+                // 先用 jAccount 静默重登再重试（只重试读请求，避免写操作重复执行）；
+                // 重登也失败才清 token，而不是无条件删。
+                if (!retried && method == "GET" && HiveSession.isLoggedIn(context)) {
+                    val fresh = runCatching { loginWithCampus() }.getOrNull()
+                    if (!fresh.isNullOrBlank()) {
+                        saveToken(fresh)
+                        return request(path, body, method, retried = true)
+                    }
+                }
                 logout()
                 throw ShareAuthException("传承交大登录已失效，请重新登录")
             }

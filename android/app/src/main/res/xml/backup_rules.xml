@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 云备份/设备迁移不带会话与凭据：shared_prefs 含登录 cookie 与各类令牌，整体排除；
+     页面快照与接口缓存含个人消息内容，同样排除。待办等普通文件仍可备份。 -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="." />
+    <exclude domain="file" path="hive_ui_cache.json" />
+    <exclude domain="file" path="cache/" />
+    <exclude domain="database" path="." />
+</full-backup-content>

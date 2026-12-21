@@ -2,6 +2,8 @@ package com.sjtuhive.app.data
 
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -63,23 +65,40 @@ data class RecycledItem(
 class CloudPanApi(private val context: Context) {
 
     private val prefs = context.getSharedPreferences("hive_cloudpan", Context.MODE_PRIVATE)
-    private var session: PanSession? = loadSession()
-    private var token: PanToken? = null
 
-    suspend fun listing(path: String): CloudListing = withContext(Dispatchers.IO) {        val state = ensureSession()
+    // 会话在所有实例间共享（云盘页/传输各建一个实例），并用锁做 singleflight：
+    // 否则多路并发会各自走一遍 SSO 登录、互相覆盖 token。
+    private var session: PanSession?
+        get() = sharedSession ?: loadSession().also { sharedSession = it }
+        set(value) { sharedSession = value }
+    private var token: PanToken?
+        get() = sharedToken
+        set(value) { sharedToken = value }
+
+    suspend fun listing(path: String): CloudListing = withContext(Dispatchers.IO) {
+        try {
+            listingOnce(path)
+        } catch (error: CampusAuthException) {
+            // 服务端提前吊销时本地 expiresAt 还没到：失效后重新 SSO 登录再重试一次，
+            // 而不是拿着死票一直报错到本地过期。
+            invalidateSession()
+            listingOnce(path)
+        }
+    }
+
+    private suspend fun listingOnce(path: String): CloudListing {
+        val state = ensureSession()
         val access = accessToken(state)
         val clean = path.trim('/')
         val endpoint = "$ORIGIN/api/v1/directory/${enc(access.libraryId)}/${enc(access.spaceId)}/" +
             "${escapePath(clean)}?access_token=${enc(access.token)}&page=1&page_size=200" +
             "&order_by=name&order_by_type=asc"
         val result = HiveHttp.raw(context, endpoint, "$ORIGIN/")
-        if (result.code == 401 || result.code == 403) {
-            token = null
-            throw CampusAuthException("云盘授权已失效，请重新授权")
-        }
+        if (result.code == 401) throw CampusAuthException("云盘授权已失效，请重新授权")
+        if (result.code == 403) error("云盘拒绝访问（HTTP 403，可能是文件权限）")
         if (result.code !in 200..299) error("交大云盘返回 HTTP ${result.code}")
         val payload = JSONObject(result.body)
-        val contents = payload.optJSONArray("contents") ?: return@withContext CloudListing(clean, emptyList())
+        val contents = payload.optJSONArray("contents") ?: return CloudListing(clean, emptyList())
         val files = mutableListOf<CloudFile>()
         for (index in 0 until contents.length()) {
             val item = contents.optJSONObject(index) ?: continue
@@ -94,11 +113,20 @@ class CloudPanApi(private val context: Context) {
                 modifiedAt = item.text("modificationTime"),
             )
         }
-        CloudListing(clean, files.sortedWith(compareBy({ !it.directory }, { it.name.lowercase() })))
+        return CloudListing(clean, files.sortedWith(compareBy({ !it.directory }, { it.name.lowercase() })))
     }
 
     /** 取文件的预签名地址（COS），可直接交给系统下载器或浏览器打开。 */
     suspend fun fileUrl(path: String, download: Boolean): String = withContext(Dispatchers.IO) {
+        try {
+            fileUrlOnce(path, download)
+        } catch (error: CampusAuthException) {
+            invalidateSession()
+            fileUrlOnce(path, download)
+        }
+    }
+
+    private suspend fun fileUrlOnce(path: String, download: Boolean): String {
         val state = ensureSession()
         val access = accessToken(state)
         val clean = path.trim('/')
@@ -106,15 +134,19 @@ class CloudPanApi(private val context: Context) {
         val endpoint = "$ORIGIN/api/v1/file/${enc(access.libraryId)}/${enc(access.spaceId)}/" +
             "${escapePath(clean)}?info&access_token=${enc(access.token)}&content_disposition=$disposition"
         val result = HiveHttp.raw(context, endpoint, "$ORIGIN/")
+        if (result.code == 401) throw CampusAuthException("云盘授权已失效，请重新授权")
         if (result.code !in 200..299) error("交大云盘返回 HTTP ${result.code}")
         val payload = JSONObject(result.body)
         val url = payload.text("cosUrl")
         if (url.isEmpty()) error("交大云盘没有返回文件地址")
-        val host = runCatching { java.net.URI(url).host }.getOrNull().orEmpty()
-        if (!host.endsWith(".sjtu.edu.cn") && !host.endsWith(".cofile.net")) {
+        val uri = runCatching { java.net.URI(url) }.getOrNull()
+        val host = uri?.host.orEmpty()
+        if (uri?.scheme != "https" ||
+            (!host.endsWith(".sjtu.edu.cn") && !host.endsWith(".cofile.net"))
+        ) {
             error("文件地址不在交大域名下")
         }
-        url
+        return url
     }
 
     /** 下载到缓存目录，供内置预览使用；同尺寸的缓存文件直接复用，重复预览不再重新下载。 */
@@ -294,7 +326,11 @@ class CloudPanApi(private val context: Context) {
                 method = "DELETE",
                 jsonBody = "{}",
             )
-            if (result.code == 401 || result.code == 403) throw CampusAuthException("云盘授权已失效，请重新授权")
+            if (result.code == 401) {
+                invalidateSession()
+                throw CampusAuthException("云盘授权已失效，请重新授权")
+            }
+            if (result.code == 403) error("云盘拒绝访问（HTTP 403，可能是文件权限）")
             if (result.code !in 200..299) {
                 val message = runCatching { JSONObject(result.body).text("message") }.getOrNull().orEmpty()
                 error(message.ifBlank { "删除失败：HTTP ${result.code}" })
@@ -352,7 +388,11 @@ class CloudPanApi(private val context: Context) {
             method = "POST",
             jsonBody = body.toString(),
         )
-        if (result.code == 401 || result.code == 403) throw CampusAuthException("云盘授权已失效，请重新授权")
+        if (result.code == 401) {
+                invalidateSession()
+                throw CampusAuthException("云盘授权已失效，请重新授权")
+            }
+            if (result.code == 403) error("云盘拒绝访问（HTTP 403，可能是文件权限）")
         if (result.code !in 200..299) error("读取回收站失败：HTTP ${result.code}")
         val payload = JSONObject(result.body)
         val contents = payload.optJSONArray("contents") ?: return@withContext emptyList()
@@ -418,7 +458,11 @@ class CloudPanApi(private val context: Context) {
                 method = "POST",
                 jsonBody = body.toString(),
             )
-            if (result.code == 401 || result.code == 403) throw CampusAuthException("云盘授权已失效，请重新授权")
+            if (result.code == 401) {
+                invalidateSession()
+                throw CampusAuthException("云盘授权已失效，请重新授权")
+            }
+            if (result.code == 403) error("云盘拒绝访问（HTTP 403，可能是文件权限）")
             if (result.code !in 200..299) {
                 val message = runCatching { JSONObject(result.body).text("message") }.getOrNull().orEmpty()
                 error(message.ifBlank { "回收站操作失败：HTTP ${result.code}" })
@@ -479,12 +523,12 @@ class CloudPanApi(private val context: Context) {
                 }
                 val active = session ?: error("上传凭证缺失")
                 val partInfo = active.parts[part] ?: error("第 $part 片缺少签名头")
-                val base = if (active.domain.startsWith("http://") ||
-                    active.domain.startsWith("https://")
-                ) {
-                    active.domain
-                } else {
-                    "https://${active.domain}"
+                // 上传凭证只走 https，服务端给 http 域名也升级，避免明文传文件分片。
+                val base = when {
+                    active.domain.startsWith("https://") -> active.domain
+                    active.domain.startsWith("http://") ->
+                        "https://" + active.domain.removePrefix("http://")
+                    else -> "https://${active.domain}"
                 }
                 val url = "$base${active.path}?uploadId=${enc(active.uploadId)}&partNumber=$part"
                 val request = okhttp3.Request.Builder()
@@ -608,13 +652,28 @@ class CloudPanApi(private val context: Context) {
     fun reset() {
         session = null
         token = null
-        prefs.edit().remove("session").apply()
+        prefs.edit().remove("session").commit()
+    }
+
+    /** 服务端确认授权失效时清掉本地会话，下一次调用会重新 SSO 登录。 */
+    private fun invalidateSession() {
+        session = null
+        token = null
+        prefs.edit().remove("session").commit()
     }
 
     private suspend fun ensureSession(): PanSession {
         val current = session
         if (current != null && current.expiresAt > System.currentTimeMillis()) return current
-        return login()
+        // singleflight：并发调用只走一次 SSO 登录，其余等结果复用。
+        return sessionMutex.withLock {
+            val rechecked = session
+            if (rechecked != null && rechecked.expiresAt > System.currentTimeMillis()) {
+                rechecked
+            } else {
+                login()
+            }
+        }
     }
 
     private suspend fun login(): PanSession {
@@ -681,33 +740,42 @@ class CloudPanApi(private val context: Context) {
             libraryId = libraryId,
             spaceId = spaceId,
             displayName = displayName,
-            expiresAt = System.currentTimeMillis() + expiresIn.coerceAtLeast(3600) * 1000,
+            expiresAt = expiresAtFrom(System.currentTimeMillis(), expiresIn),
         )
         session = created
         token = null
-        prefs.edit().putString("session", created.toJson().toString()).apply()
+        prefs.edit().putString("session", SecureStore.encryptPref(context, created.toJson().toString())).commit()
         return created
     }
 
     private suspend fun accessToken(state: PanSession): PanToken {
         val cached = token
         if (cached != null && cached.expiresAt > System.currentTimeMillis()) return cached
+        return tokenMutex.withLock {
+            val rechecked = token
+            if (rechecked != null && rechecked.expiresAt > System.currentTimeMillis()) {
+                rechecked
+            } else {
+                fetchAccessToken(state)
+            }
+        }
+    }
+
+    private suspend fun fetchAccessToken(state: PanSession): PanToken {
         val issued = requestJson(
             "$ORIGIN/user/v1/space/1/personal?user_token=${enc(state.userToken)}&device_id=${enc(deviceId())}",
             post = true,
         )
         val value = issued.text("accessToken")
         if (value.isEmpty()) {
-            session = null
-            prefs.edit().remove("session").apply()
+            invalidateSession()
             throw CampusAuthException("云盘授权已失效，请重新授权")
         }
         val created = PanToken(
             token = value,
             libraryId = issued.text("libraryId").ifBlank { state.libraryId },
             spaceId = issued.text("spaceId").ifBlank { state.spaceId },
-            expiresAt = System.currentTimeMillis() +
-                (issued.optLong("expiresIn", 300L) - 60L).coerceAtLeast(60L) * 1000,
+            expiresAt = expiresAtFrom(System.currentTimeMillis(), issued.optLong("expiresIn", 300L)),
         )
         token = created
         return created
@@ -744,7 +812,9 @@ class CloudPanApi(private val context: Context) {
     }
 
     private fun loadSession(): PanSession? {
-        val raw = prefs.getString("session", null) ?: return null
+        val stored = prefs.getString("session", null) ?: return null
+        val raw = SecureStore.decryptPref(context, stored)
+        if (raw.isBlank()) return null
         return runCatching {
             val json = JSONObject(raw)
             PanSession(
@@ -761,7 +831,7 @@ class CloudPanApi(private val context: Context) {
         val existing = prefs.getString("device_id", null)
         if (!existing.isNullOrBlank()) return existing
         val value = "sjtu-" + UUID.randomUUID().toString().replace("-", "")
-        prefs.edit().putString("device_id", value).apply()
+        prefs.edit().putString("device_id", value).commit()
         return value
     }
 
@@ -806,5 +876,9 @@ class CloudPanApi(private val context: Context) {
 
     companion object {
         private const val ORIGIN = "https://pan.sjtu.edu.cn"
+        @Volatile private var sharedSession: PanSession? = null
+        @Volatile private var sharedToken: PanToken? = null
+        private val sessionMutex = Mutex()
+        private val tokenMutex = Mutex()
     }
 }

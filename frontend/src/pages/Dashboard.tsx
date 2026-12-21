@@ -20,7 +20,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { format } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
 import { toast } from 'sonner';
-import { call, hasBackend, on } from '@/lib/bridge';
+import { call, isMockMode, on } from '@/lib/bridge';
 import type {
   PortalMessage,
   PortalMessageState,
@@ -200,7 +200,8 @@ export function Dashboard() {
   const navigate = useApp((state) => state.navigate);
   const setCommandOpen = useApp((state) => state.setCommandOpen);
   const appInfo = useSettings((state) => state.info);
-  const mock = !hasBackend();
+  // 只有纯浏览器预览才算演示模式；原生壳里绑定缺失是后端故障，不显示假数据。
+  const mock = isMockMode();
 
   useEffect(() => {
     const refresh = data.refresh;

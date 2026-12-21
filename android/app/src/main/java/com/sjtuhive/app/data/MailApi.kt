@@ -75,11 +75,11 @@ class MailApi(private val context: Context) {
             .putInt("imap_port", account.imapPort)
             .putString("smtp_host", account.smtpHost)
             .putInt("smtp_port", account.smtpPort)
-            .apply()
+            .commit()
     }
 
     fun logout() {
-        prefs.edit().clear().apply()
+        prefs.edit().clear().commit()
     }
 
     suspend fun folders(): List<MailFolder> = withContext(Dispatchers.IO) {
@@ -523,25 +523,48 @@ class MailApi(private val context: Context) {
     }
 }
 
-/** 用 Android Keystore 的 AES/GCM 加密邮箱密码，避免明文落盘。 */
+/** 用 Android Keystore 的 AES/GCM 加密凭据，避免明文落盘。 */
 object SecureStore {
     private const val ALIAS = "hive_mail_secret"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private val keyLock = Any()
 
+    /**
+     * 加密失败必须抛错让调用方感知，绝不能返回空串静默丢凭据——
+     * 旧实现失败时把空密码落盘，用户只看到“保存了却登不上”。
+     */
     fun encrypt(context: Context, value: String): String {
         if (value.isEmpty()) return ""
-        return runCatching {
+        return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, key())
             val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
             Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
-        }.getOrDefault("")
+        } catch (error: Exception) {
+            throw IllegalStateException("凭据加密失败，未保存，请重试", error)
+        }
     }
 
+    private const val PREF_PREFIX = "enc:v1:"
+
+    /** 带版本前缀加密后落盘；与 [decryptPref] 配对，旧版明文值仍可读。 */
+    fun encryptPref(context: Context, value: String): String =
+        if (value.isEmpty()) "" else PREF_PREFIX + encrypt(context, value)
+
+    /** 读 [encryptPref] 写的值；没有前缀的视为旧版明文，原样返回（下次写入时迁移）。 */
+    fun decryptPref(context: Context, stored: String): String =
+        if (stored.startsWith(PREF_PREFIX)) {
+            decrypt(context, stored.removePrefix(PREF_PREFIX))
+        } else {
+            stored
+        }
+
+    /** 解密失败返回空串（密钥已失效时无从恢复），但不改动落盘数据。 */
     fun decrypt(context: Context, value: String): String {
         if (value.isEmpty()) return ""
         return runCatching {
             val data = Base64.decode(value, Base64.NO_WRAP)
+            require(data.size > 12) { "密文过短" }
             val iv = data.copyOfRange(0, 12)
             val encrypted = data.copyOfRange(12, data.size)
             val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -550,9 +573,10 @@ object SecureStore {
         }.getOrDefault("")
     }
 
-    private fun key(): SecretKey {
+    /** 密钥生成必须同步：并发首次调用会互相覆盖别名，导致先加密的凭据解不开。 */
+    private fun key(): SecretKey = synchronized(keyLock) {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
+        (store.getEntry(ALIAS, null) as? KeyStore.SecretKeyEntry)?.let { return@synchronized it.secretKey }
         val generator = KeyGenerator.getInstance(
             android.security.keystore.KeyProperties.KEY_ALGORITHM_AES,
             "AndroidKeyStore",
@@ -567,6 +591,6 @@ object SecureStore {
                 .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
                 .build(),
         )
-        return generator.generateKey()
+        generator.generateKey()
     }
 }

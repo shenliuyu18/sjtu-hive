@@ -29,11 +29,9 @@ import kotlinx.coroutines.withContext
  *
  * zip 结构：
  *   manifest.json            版本、时间、内容清单
- *   shared_prefs/<name>.xml  全部偏好（主题、账号、缓存开关等）
- *   files/hive_ui_cache.json 页面快照
+ *   shared_prefs/<name>.xml  非敏感偏好（主题、缓存开关等；会话/令牌类偏好一律排除）
  *   files/todo.json          本地待办
- *   files/cache/…            HiveCache 接口缓存
- *   secrets.json             邮箱密码等（已解密，受口令保护）
+ *   secrets.json             邮箱密码等（已解密，仅在口令加密备份中包含）
  *
  * 加密格式：magic "HIVEA1" + salt(16) + nonce(12) + AES-GCM(body)
  */
@@ -55,28 +53,26 @@ object BackupApi {
             }
             addBytes(zip, "manifest.json", manifest.toString(2).toByteArray())
 
-            // 全部 SharedPreferences（主题、邮箱账号、Canvas token、缓存开关等）
+            // 非敏感 SharedPreferences；会话 cookie、模块令牌、邮箱账号、WebDAV 密码
+            // 等凭据类偏好一律不进备份（旧实现全部打包，未加密备份等于明文导出全部登录态）。
             val prefsDir = File(context.applicationContext.filesDir.parentFile, "shared_prefs")
-            prefsDir.listFiles()?.filter { it.isFile && it.name.endsWith(".xml") }?.forEach { file ->
-                addBytes(zip, "shared_prefs/${file.name}", file.readBytes())
-            }
+            prefsDir.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".xml") }
+                ?.filter { it.name.removeSuffix(".xml") !in SENSITIVE_PREFS }
+                ?.forEach { file ->
+                    addBytes(zip, "shared_prefs/${file.name}", file.readBytes())
+                }
 
-            // 应用数据文件
-            listOf("hive_ui_cache.json", "todo.json").forEach { name ->
+            // 应用数据文件：只带待办；页面快照与接口缓存含个人消息内容且可再生，不进备份。
+            listOf("todo.json").forEach { name ->
                 val file = File(context.filesDir, name)
                 if (file.exists()) addBytes(zip, "files/$name", file.readBytes())
             }
-            val cacheDir = File(context.filesDir, "cache")
-            if (cacheDir.exists()) {
-                cacheDir.walkBottomUp().filter { it.isFile }.forEach { file ->
-                    val rel = file.relativeTo(cacheDir).path.replace(File.separatorChar, '/')
-                    addBytes(zip, "files/cache/$rel", file.readBytes())
-                }
-            }
 
-            // 凭据：邮箱密码（Keystore 加密态不可迁移，解密后放进来，靠口令保护）
+            // 凭据：邮箱密码（Keystore 加密态不可迁移，解密后放进来）只允许进
+            // 口令加密备份；未加密备份绝不包含明文密码。
             val secrets = JSONObject()
-            runCatching {
+            if (!passphrase.isNullOrBlank()) runCatching {
                 val account = MailApi(context).account()
                 if (account != null) {
                     secrets.put(
@@ -115,19 +111,33 @@ object BackupApi {
                 val bytes = zip.readBytes()
                 when {
                     name.startsWith("shared_prefs/") && name.endsWith(".xml") -> {
-                        File(prefsDir, name.removePrefix("shared_prefs/")).writeBytes(bytes)
-                        restored++
+                        val fileName = name.removePrefix("shared_prefs/")
+                        // 旧备份里可能带凭据类偏好，恢复时跳过，避免把过期/他人登录态写回；
+                        // 同时防路径穿越（../）。
+                        if (fileName.contains('/') || fileName.contains("..") ||
+                            fileName.removeSuffix(".xml") in SENSITIVE_PREFS
+                        ) {
+                            // 跳过
+                        } else {
+                            File(prefsDir, fileName).writeBytes(bytes)
+                            restored++
+                        }
                     }
                     name.startsWith("files/cache/") -> {
-                        val rel = name.removePrefix("files/cache/")
-                        val target = File(File(context.filesDir, "cache"), rel)
-                        target.parentFile?.mkdirs()
-                        target.writeBytes(bytes)
-                        restored++
+                        val target = safeChild(File(context.filesDir, "cache"), name.removePrefix("files/cache/"))
+                        if (target != null) {
+                            target.parentFile?.mkdirs()
+                            target.writeBytes(bytes)
+                            restored++
+                        }
                     }
                     name.startsWith("files/") && !name.endsWith("manifest.json") -> {
-                        File(context.filesDir, name.removePrefix("files/")).writeBytes(bytes)
-                        restored++
+                        val target = safeChild(context.filesDir, name.removePrefix("files/"))
+                        if (target != null) {
+                            target.parentFile?.mkdirs()
+                            target.writeBytes(bytes)
+                            restored++
+                        }
                     }
                     name == "secrets.json" -> {
                         val secrets = runCatching { JSONObject(bytes.toString(Charsets.UTF_8)) }.getOrNull()
@@ -192,6 +202,26 @@ object BackupApi {
         return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
     }
 
+    /** 防 zip 路径穿越：目标必须落在 [parent] 之内。 */
+    private fun safeChild(parent: File, rel: String): File? {
+        if (rel.isBlank() || rel.startsWith("/") || rel.contains("\\")) return null
+        val target = File(parent, rel).canonicalFile
+        val root = parent.canonicalFile
+        return target.takeIf { it.path.startsWith(root.path + File.separator) }
+    }
+
+    /** 含会话/令牌/密码的偏好文件，备份与恢复都排除。 */
+    private val SENSITIVE_PREFS = setOf(
+        "hive_session",
+        "hive_cloudpan",
+        "hive_canvas",
+        "hive_classroom",
+        "hive_course",
+        "hive_share",
+        "hive_mail_account",
+        "hive_webdav",
+    )
+
     private fun addBytes(zip: ZipOutputStream, name: String, bytes: ByteArray) {
         zip.putNextEntry(ZipEntry(name))
         zip.write(bytes)
@@ -203,11 +233,13 @@ object BackupApi {
  * WebDAV：备份上传/列表/下载。用 PUT / PROPFIND / GET 三个方法，
  * 兼容坚果云、Nextcloud 等常见实现。
  */
-class WebDavClient(context: Context) {
+class WebDavClient(private val context: Context) {
     private val prefs = context.getSharedPreferences("hive_webdav", Context.MODE_PRIVATE)
     private val client = okhttp3.OkHttpClient.Builder()
         .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+        .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
     data class Config(val url: String, val user: String, val password: String, val dir: String)
@@ -218,7 +250,7 @@ class WebDavClient(context: Context) {
         return Config(
             url = url.trimEnd('/'),
             user = prefs.getString("user", "").orEmpty(),
-            password = prefs.getString("password", "").orEmpty(),
+            password = SecureStore.decryptPref(context, prefs.getString("password", "").orEmpty()),
             dir = prefs.getString("dir", "SJTU-Hive").orEmpty().trim('/'),
         )
     }
@@ -227,12 +259,12 @@ class WebDavClient(context: Context) {
         prefs.edit()
             .putString("url", config.url.trim().trimEnd('/'))
             .putString("user", config.user.trim())
-            .putString("password", config.password)
+            .putString("password", SecureStore.encryptPref(context, config.password))
             .putString("dir", config.dir.trim('/'))
-            .apply()
+            .commit()
     }
 
-    fun clear() = prefs.edit().clear().apply()
+    fun clear() = prefs.edit().clear().commit()
 
     private fun authHeader(config: Config): String =
         okhttp3.Credentials.basic(config.user, config.password)

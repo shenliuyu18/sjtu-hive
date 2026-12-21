@@ -128,8 +128,8 @@ fun ScheduleScreen(
         // 日历与考试互不依赖，并发读取；哪一路失败只影响自己那一块。
         val eventsDeferred = async {
             var result = runCatching { loadEvents() }
-            if (result.isFailure) {
-                // 日历会话过期时先静默续期再重试一次。
+            if (result.exceptionOrNull() is com.sjtuhive.app.data.CampusAuthException) {
+                // 只有确认登录失效才静默续期再重试；断网不触发续期。
                 CampusSession.refresh(context, "calendar.sjtu.edu.cn")
                 result = runCatching { loadEvents() }
             }
@@ -137,7 +137,7 @@ fun ScheduleScreen(
         }
         val examDeferred = async {
             var result = runCatching { loadExams() }
-            if (result.isFailure) {
+            if (result.exceptionOrNull() is com.sjtuhive.app.data.CampusAuthException) {
                 CampusSession.refresh(context, "i.sjtu.edu.cn")
                 result = runCatching { loadExams() }
             }

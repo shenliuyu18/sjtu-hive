@@ -319,16 +319,22 @@ fun EmailScreen(
                             error = "请填写邮箱地址和密码"
                             return@Button
                         }
-                        api.save(
-                            MailAccount(
+                        val saved = runCatching {
+                            api.save(
+                                MailAccount(
                                 address = address.trim(),
                                 password = password,
                                 imapHost = "mail.sjtu.edu.cn",
                                 imapPort = 993,
                                 smtpHost = "mail.sjtu.edu.cn",
-                                smtpPort = 465,
-                            ),
-                        )
+                                    smtpPort = 465,
+                                ),
+                            )
+                        }
+                        if (saved.isFailure) {
+                            error = saved.exceptionOrNull()?.message ?: "保存失败"
+                            return@Button
+                        }
                         error = null
                         configured = true
                         reload++

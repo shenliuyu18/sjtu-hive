@@ -25,7 +25,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         // 升级旧版只保存 my.sjtu 会话的数据：把 WebView 里各个交大站点的 cookie 一起收进来。
-        HiveSession.refreshFromWebView(this)
+        runCatching { HiveSession.refreshFromWebView(this) }
         HiveNotifications.ensureChannel(this)
         HiveNotifications.ensureScheduled(this)
         if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0) {

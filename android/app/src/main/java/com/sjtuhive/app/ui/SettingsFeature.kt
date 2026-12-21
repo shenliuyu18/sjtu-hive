@@ -633,7 +633,8 @@ fun SettingsScreen(
                 TextButton(
                     onClick = {
                         confirmLogout = false
-                        HiveSession.clear(context)
+                        // 清主会话 + 派生模块令牌 + 后台任务，避免换账号串数据。
+                        HiveSession.clearAll(context)
                         runCatching {
                             android.webkit.CookieManager.getInstance().removeAllCookies(null)
                             android.webkit.CookieManager.getInstance().flush()

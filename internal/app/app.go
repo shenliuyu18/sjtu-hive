@@ -544,6 +544,13 @@ func (a *App) registerServices() {
 }
 
 func (a *App) Shutdown(context.Context) {
+	// Persist any debounced campus save before anything snapshots or
+	// closes, so a login finished just before quitting survives.
+	if a.campus != nil {
+		if err := a.campus.Flush(); err != nil && a.logger != nil {
+			a.logger.Warn("flush campus session on shutdown", "error", err)
+		}
+	}
 	if a.tray != nil {
 		a.tray.Close()
 	}

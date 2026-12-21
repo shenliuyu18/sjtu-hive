@@ -535,10 +535,13 @@ fun ShuiyuanScreen(
                 ) {
                     Button(
                         onClick = {
-                            HiveSession.refreshFromWebView(context)
+                            runCatching { HiveSession.refreshFromWebView(context) }
                             connected = api.isConnected()
-                            if (!connected) error = "登录未完成，请重试"
-                            showLogin = false
+                            if (!connected) {
+                                error = "登录未完成，请在页面内完成登录后再点完成"
+                            } else {
+                                showLogin = false
+                            }
                         },
                     ) { Text("完成登录") }
                     Button(onClick = { showLogin = false }) { Text("取消") }

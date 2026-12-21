@@ -51,6 +51,7 @@ import coil.ImageLoader
 import coil.compose.SubcomposeAsyncImage
 import coil.decode.SvgDecoder
 import coil.request.ImageRequest
+import com.sjtuhive.app.data.HiveSession
 import com.sjtuhive.app.data.PortalServicesApi
 import com.sjtuhive.app.data.ServiceApp
 import com.sjtuhive.app.data.ServiceCatalog
@@ -353,11 +354,22 @@ fun ServicesScreen(
     }
 
     formTarget?.let { (name, url) ->
-        BackHandler { formTarget = null }
+        // 关闭办事表单前把 WebView 里新种的 cookie 同步回存储，
+        // 否则表单里刚续上的会话 OkHttp 用不到、关掉就“掉线”。
+        fun closeForm() {
+            runCatching { HiveSession.refreshFromWebView(context) }
+            formTarget = null
+            reload++
+        }
+        BackHandler { closeForm() }
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             LoginWebView(startUrl = url, onWebView = { view ->
                 view.settings.userAgentString = com.sjtuhive.app.data.HiveHttp.USER_AGENT
             })
+            Button(
+                onClick = { closeForm() },
+                modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd).padding(16.dp),
+            ) { Text("关闭") }
         }
     }
 }

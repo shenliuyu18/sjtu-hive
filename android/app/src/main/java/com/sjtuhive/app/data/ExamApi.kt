@@ -33,12 +33,29 @@ class ExamApi(private val context: Context) {
     suspend fun upcoming(): List<ExamItem> = withContext(Dispatchers.IO) {
         val page = try {
             queryExams()
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
         } catch (error: Exception) {
             val message = error.message.orEmpty()
             if (!message.contains("901") && error !is CampusAuthException) throw error
-            // 教学网旧 JSESSIONID 失效时不会自动跳 SSO，清掉后重新走一次。
-            HiveSession.removeHost(context, "i.sjtu.edu.cn")
-            queryExams()
+            // 先静默续期一次；仍失败才只删教学网的会话 cookie（不整桶删，
+            // 桶里可能还有其他有效票据），再重试一次。
+            CampusSession.refresh(context, "i.sjtu.edu.cn")
+            try {
+                queryExams()
+            } catch (retryError: kotlinx.coroutines.CancellationException) {
+                throw retryError
+            } catch (retryError: Exception) {
+                if (retryError !is CampusAuthException &&
+                    retryError.message?.contains("901") != true
+                ) {
+                    throw retryError
+                }
+                HiveSession.removeCookies(context, "i.sjtu.edu.cn") { name ->
+                    name.contains("SESSION", ignoreCase = true)
+                }
+                queryExams()
+            }
         }
         // 接口返回整学期考试，已经考完的不再展示：有结束时刻按结束时刻，
         // 只有日期（无具体时段）的考试以当天 23:59 为止。

@@ -49,6 +49,32 @@ func (s cloudPanSession) valid() bool {
 	return s.UserToken != "" && time.Now().Before(s.ExpiresAt)
 }
 
+// cloudPanUserExpiry trusts a positive expiresIn as-is instead of flooring
+// it to an hour: claiming a longer life than the server granted only delays
+// the inevitable 401. The fallback applies only when the field is absent.
+func cloudPanUserExpiry(now time.Time, expiresIn int64) time.Time {
+	if expiresIn <= 0 {
+		return now.Add(time.Hour)
+	}
+	return now.Add(time.Duration(expiresIn) * time.Second)
+}
+
+// cloudPanAccessExpiry likewise trusts expiresIn, keeping a safety margin
+// proportional to the granted life.
+func cloudPanAccessExpiry(now time.Time, expiresIn int64) time.Time {
+	if expiresIn <= 0 {
+		return now.Add(25 * time.Minute)
+	}
+	ttl := time.Duration(expiresIn) * time.Second
+	switch {
+	case ttl > 90*time.Second:
+		ttl -= 60 * time.Second
+	case ttl > 10*time.Second:
+		ttl -= 5 * time.Second
+	}
+	return now.Add(ttl)
+}
+
 type cloudPanAccessToken struct {
 	Token     string
 	SpaceID   string
@@ -97,6 +123,8 @@ type CloudPan struct {
 	session cloudPanSession
 	token   cloudPanAccessToken
 	state   CloudPanState
+	// loginMu singleflights silent re-login after a user_token 401.
+	loginMu sync.Mutex
 
 	appCtx          context.Context
 	transferCtx     context.Context
@@ -150,14 +178,86 @@ func (p *CloudPan) deviceID() string {
 	return value
 }
 
+// do performs a request and, on a 401, recovers once: an expired
+// access_token is invalidated and re-exchanged, an expired user_token is
+// silently re-logged-in through the campus jAccount session. The retry
+// rewrites only the token query parameter. 403 is not retried (it can be a
+// permission error) and nothing is cleared on network failures.
 func (p *CloudPan) do(ctx context.Context, method, rawURL string, body string, headers map[string]string, target any) error {
+	status, err := p.doOnce(ctx, p.client, method, rawURL, body, headers, target)
+	if err == nil || status != http.StatusUnauthorized || !errors.Is(err, ErrCloudPanAuth) {
+		return err
+	}
+	parsed, parseErr := url.Parse(rawURL)
+	if parseErr != nil {
+		return err
+	}
+	query := parsed.Query()
+	if stale := query.Get("access_token"); stale != "" {
+		fresh, refreshErr := p.refreshAccessToken(ctx, stale)
+		if refreshErr != nil {
+			return err
+		}
+		query.Set("access_token", fresh.Token)
+		parsed.RawQuery = query.Encode()
+		_, retryErr := p.doOnce(ctx, p.client, method, parsed.String(), body, headers, target)
+		return retryErr
+	}
+	if stale := query.Get("user_token"); stale != "" {
+		p.mu.Lock()
+		current := p.session.UserToken
+		p.mu.Unlock()
+		// Only recover when the failed token is still the stored session;
+		// a sign-out in flight must not resurrect the login.
+		if current == "" || current != stale {
+			return err
+		}
+		if reloginErr := p.reloginSilent(ctx, stale); reloginErr != nil {
+			return err
+		}
+		p.mu.Lock()
+		fresh := p.session.UserToken
+		p.mu.Unlock()
+		if fresh == "" || fresh == stale {
+			return err
+		}
+		query.Set("user_token", fresh)
+		parsed.RawQuery = query.Encode()
+		_, retryErr := p.doOnce(ctx, p.client, method, parsed.String(), body, headers, target)
+		return retryErr
+	}
+	return err
+}
+
+// reloginSilent re-runs the campus SSO login once per stale token;
+// concurrent 401s share the result.
+func (p *CloudPan) reloginSilent(ctx context.Context, staleUserToken string) error {
+	if p.campus == nil || !p.campus.Connected() {
+		return ErrCloudPanAuth
+	}
+	p.loginMu.Lock()
+	defer p.loginMu.Unlock()
+	p.mu.Lock()
+	current := p.session
+	p.mu.Unlock()
+	if current.UserToken == "" {
+		return ErrCloudPanAuth
+	}
+	if current.UserToken != staleUserToken && current.valid() {
+		return nil
+	}
+	_, err := p.loginLocked(ctx)
+	return err
+}
+
+func (p *CloudPan) doOnce(ctx context.Context, client *http.Client, method, rawURL string, body string, headers map[string]string, target any) (int, error) {
 	var reader io.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
 	}
 	request, err := http.NewRequestWithContext(ctx, method, rawURL, reader)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	request.Header.Set("User-Agent", portalUserAgent)
 	request.Header.Set("Accept", "application/json, text/plain, */*")
@@ -166,17 +266,17 @@ func (p *CloudPan) do(ctx context.Context, method, rawURL string, body string, h
 	for key, value := range headers {
 		request.Header.Set(key, value)
 	}
-	response, err := p.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
-		return errors.New("无法连接交大云盘，请检查网络后重试")
+		return 0, errors.New("无法连接交大云盘，请检查网络后重试")
 	}
 	defer response.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20))
 	if err != nil {
-		return err
+		return response.StatusCode, err
 	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
-		return ErrCloudPanAuth
+		return response.StatusCode, ErrCloudPanAuth
 	}
 	if response.StatusCode >= 400 {
 		var failure struct {
@@ -185,21 +285,27 @@ func (p *CloudPan) do(ctx context.Context, method, rawURL string, body string, h
 		}
 		_ = json.Unmarshal(data, &failure)
 		if failure.Message != "" {
-			return fmt.Errorf("交大云盘返回 %d：%s", response.StatusCode, failure.Message)
+			return response.StatusCode, fmt.Errorf("交大云盘返回 %d：%s", response.StatusCode, failure.Message)
 		}
-		return fmt.Errorf("交大云盘返回 HTTP %d", response.StatusCode)
+		return response.StatusCode, fmt.Errorf("交大云盘返回 HTTP %d", response.StatusCode)
 	}
 	if target != nil {
 		if err := json.Unmarshal(data, target); err != nil {
-			return fmt.Errorf("交大云盘响应格式无法识别：%w", err)
+			return response.StatusCode, fmt.Errorf("交大云盘响应格式无法识别：%w", err)
 		}
 	}
-	return nil
+	return response.StatusCode, nil
 }
 
 // Login walks the jAccount SSO chain silently: the campus cookie jar already holds
 // a JAAuthCookie, so the authorize endpoint redirects straight back with a code.
 func (p *CloudPan) Login(ctx context.Context) (CloudPanState, error) {
+	p.loginMu.Lock()
+	defer p.loginMu.Unlock()
+	return p.loginLocked(ctx)
+}
+
+func (p *CloudPan) loginLocked(ctx context.Context) (CloudPanState, error) {
 	if !p.campus.Connected() {
 		return p.State(), errors.New("请先登录教学网（交我办同一套 jAccount 账号）")
 	}
@@ -290,7 +396,7 @@ func (p *CloudPan) Login(ctx context.Context) (CloudPanState, error) {
 		UserID:    verified.UserID,
 		UserToken: verified.UserToken,
 		CorpID:    corpID,
-		ExpiresAt: time.Now().Add(time.Duration(maxInt64(verified.ExpiresIn, 3600)) * time.Second),
+		ExpiresAt: cloudPanUserExpiry(time.Now(), verified.ExpiresIn),
 	}
 	for _, organization := range verified.Organizations {
 		if session.LibraryID == "" {
@@ -359,10 +465,11 @@ func (p *CloudPan) refreshPersonalSpace(ctx context.Context, client *http.Client
 }
 
 func (p *CloudPan) requestWith(ctx context.Context, client *http.Client, method, rawURL, body string, headers map[string]string, target any) error {
-	saved := p.client
-	p.client = client
-	defer func() { p.client = saved }()
-	return p.do(ctx, method, rawURL, body, headers, target)
+	// Login-flow requests use the campus cookie client directly; swapping
+	// p.client would race concurrent API calls. No 401 recovery here: this
+	// is the recovery path itself.
+	_, err := p.doOnce(ctx, client, method, rawURL, body, headers, target)
+	return err
 }
 
 // accessToken returns a valid per-space token, refreshing it when it expires.
@@ -371,14 +478,57 @@ func (p *CloudPan) accessToken(ctx context.Context, spaceID string) (cloudPanAcc
 	session := p.session
 	cached := p.token
 	p.mu.Unlock()
-	if !session.valid() {
-		return cloudPanAccessToken{}, ErrCloudPanAuth
-	}
 	if spaceID == "" {
 		spaceID = session.SpaceID
 	}
 	if cached.Token != "" && cached.SpaceID == spaceID && time.Now().Before(cached.ExpiresAt) {
 		return cached, nil
+	}
+	return p.issueAccessToken(ctx, spaceID)
+}
+
+// refreshAccessToken invalidates the stale cached token after a 401 and
+// exchanges a fresh one. If another goroutine already refreshed, its token
+// is reused.
+func (p *CloudPan) refreshAccessToken(ctx context.Context, stale string) (cloudPanAccessToken, error) {
+	p.mu.Lock()
+	cached := p.token
+	spaceID := cached.SpaceID
+	if cached.Token == stale {
+		p.token = cloudPanAccessToken{}
+		cached = cloudPanAccessToken{}
+	}
+	p.mu.Unlock()
+	if cached.Token != "" && time.Now().Before(cached.ExpiresAt) {
+		return cached, nil
+	}
+	if spaceID == "" {
+		p.mu.Lock()
+		spaceID = p.session.SpaceID
+		p.mu.Unlock()
+	}
+	return p.issueAccessToken(ctx, spaceID)
+}
+
+func (p *CloudPan) issueAccessToken(ctx context.Context, spaceID string) (cloudPanAccessToken, error) {
+	p.mu.Lock()
+	session := p.session
+	p.mu.Unlock()
+	if !session.valid() {
+		// The stored user_token expired locally; try a silent campus
+		// re-login before giving up, unless there is no session at all.
+		if session.UserToken == "" || p.reloginSilent(ctx, session.UserToken) != nil {
+			return cloudPanAccessToken{}, ErrCloudPanAuth
+		}
+		p.mu.Lock()
+		session = p.session
+		p.mu.Unlock()
+		if spaceID == "" {
+			spaceID = session.SpaceID
+		}
+	}
+	if spaceID == "" {
+		spaceID = session.SpaceID
 	}
 	values := url.Values{}
 	values.Set("user_token", session.UserToken)
@@ -407,7 +557,7 @@ func (p *CloudPan) accessToken(ctx context.Context, spaceID string) (cloudPanAcc
 		Token:     issued.AccessToken,
 		SpaceID:   firstNonEmpty(issued.SpaceID, spaceID),
 		LibraryID: firstNonEmpty(issued.LibraryID, session.LibraryID),
-		ExpiresAt: time.Now().Add(time.Duration(maxInt64(issued.ExpiresIn, 300)-60) * time.Second),
+		ExpiresAt: cloudPanAccessExpiry(time.Now(), issued.ExpiresIn),
 	}
 	p.mu.Lock()
 	p.token = token
@@ -594,42 +744,54 @@ func (p *CloudPan) Upload(ctx context.Context, localPath, dir, spaceID string) (
 	userIDText := strconv.Itoa(userID)
 
 	// 1. 申请上传槽：服务端返回对象存储地址、预签名头与 confirmKey。
-	slotValues := url.Values{}
-	slotValues.Set("access_token", token.Token)
-	slotValues.Set("user_id", userIDText)
-	slotValues.Set("conflict_resolution_strategy", "rename")
-	slotValues.Set("filesize", strconv.FormatInt(info.Size(), 10))
-	slotEndpoint := fmt.Sprintf("%s/api/v1/file/%s/%s/%s?%s", cloudPanOrigin,
-		url.PathEscape(token.LibraryID), url.PathEscape(token.SpaceID),
-		escapePanPath(targetPath), slotValues.Encode())
-	slotRequest, err := http.NewRequestWithContext(ctx, http.MethodPut, slotEndpoint, nil)
-	if err != nil {
-		return CloudPanFile{}, err
-	}
-	slotRequest.Header.Set("User-Agent", portalUserAgent)
-	slotRequest.Header.Set("Accept", "application/json, text/plain, */*")
-	slotRequest.Header.Set("Origin", cloudPanOrigin)
-	slotRequest.Header.Set("Referer", cloudPanOrigin+"/")
-	slotResponse, err := p.client.Do(slotRequest)
-	if err != nil {
-		return CloudPanFile{}, errors.New("上传失败：无法连接交大云盘")
-	}
-	slotData, _ := io.ReadAll(io.LimitReader(slotResponse.Body, 1<<20))
-	slotResponse.Body.Close()
-	if slotResponse.StatusCode == http.StatusUnauthorized || slotResponse.StatusCode == http.StatusForbidden {
-		return CloudPanFile{}, ErrCloudPanAuth
-	}
-	if slotResponse.StatusCode >= 400 {
-		return CloudPanFile{}, cloudPanUploadError(slotResponse.StatusCode, slotData)
-	}
+	// A 401 here means the access_token died mid-flight: re-exchange once.
 	var slot struct {
 		Domain     string            `json:"domain"`
 		Path       string            `json:"path"`
 		Headers    map[string]string `json:"headers"`
 		ConfirmKey string            `json:"confirmKey"`
 	}
-	if err := json.Unmarshal(slotData, &slot); err != nil || slot.Domain == "" || slot.Path == "" || slot.ConfirmKey == "" {
-		return CloudPanFile{}, errors.New("交大云盘没有返回可用的上传地址")
+	for attempt := 0; ; attempt++ {
+		slotValues := url.Values{}
+		slotValues.Set("access_token", token.Token)
+		slotValues.Set("user_id", userIDText)
+		slotValues.Set("conflict_resolution_strategy", "rename")
+		slotValues.Set("filesize", strconv.FormatInt(info.Size(), 10))
+		slotEndpoint := fmt.Sprintf("%s/api/v1/file/%s/%s/%s?%s", cloudPanOrigin,
+			url.PathEscape(token.LibraryID), url.PathEscape(token.SpaceID),
+			escapePanPath(targetPath), slotValues.Encode())
+		slotRequest, err := http.NewRequestWithContext(ctx, http.MethodPut, slotEndpoint, nil)
+		if err != nil {
+			return CloudPanFile{}, err
+		}
+		slotRequest.Header.Set("User-Agent", portalUserAgent)
+		slotRequest.Header.Set("Accept", "application/json, text/plain, */*")
+		slotRequest.Header.Set("Origin", cloudPanOrigin)
+		slotRequest.Header.Set("Referer", cloudPanOrigin+"/")
+		slotResponse, err := p.client.Do(slotRequest)
+		if err != nil {
+			return CloudPanFile{}, errors.New("上传失败：无法连接交大云盘")
+		}
+		slotData, _ := io.ReadAll(io.LimitReader(slotResponse.Body, 1<<20))
+		slotResponse.Body.Close()
+		if slotResponse.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			fresh, refreshErr := p.refreshAccessToken(ctx, token.Token)
+			if refreshErr != nil {
+				return CloudPanFile{}, ErrCloudPanAuth
+			}
+			token = fresh
+			continue
+		}
+		if slotResponse.StatusCode == http.StatusUnauthorized || slotResponse.StatusCode == http.StatusForbidden {
+			return CloudPanFile{}, ErrCloudPanAuth
+		}
+		if slotResponse.StatusCode >= 400 {
+			return CloudPanFile{}, cloudPanUploadError(slotResponse.StatusCode, slotData)
+		}
+		if err := json.Unmarshal(slotData, &slot); err != nil || slot.Domain == "" || slot.Path == "" || slot.ConfirmKey == "" {
+			return CloudPanFile{}, errors.New("交大云盘没有返回可用的上传地址")
+		}
+		break
 	}
 	cosURL := "https://" + slot.Domain + slot.Path
 	if err := validateCloudPanMediaURL(cosURL); err != nil {
@@ -669,31 +831,44 @@ func (p *CloudPan) Upload(ctx context.Context, localPath, dir, spaceID string) (
 		return CloudPanFile{}, fmt.Errorf("上传失败：对象存储返回 HTTP %d", putResponse.StatusCode)
 	}
 
-	// 3. confirm 让文件出现在目录里。
-	confirmValues := url.Values{}
-	confirmValues.Set("access_token", token.Token)
-	confirmValues.Set("user_id", userIDText)
-	confirmValues.Set("conflict_resolution_strategy", "rename")
-	confirmEndpoint := fmt.Sprintf("%s/api/v1/file/%s/%s/%s?confirm&%s", cloudPanOrigin,
-		url.PathEscape(token.LibraryID), url.PathEscape(token.SpaceID),
-		url.PathEscape(slot.ConfirmKey), confirmValues.Encode())
-	confirmRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, confirmEndpoint, strings.NewReader("{}"))
-	if err != nil {
-		return CloudPanFile{}, err
-	}
-	confirmRequest.Header.Set("User-Agent", portalUserAgent)
-	confirmRequest.Header.Set("Accept", "application/json, text/plain, */*")
-	confirmRequest.Header.Set("Content-Type", "application/json")
-	confirmRequest.Header.Set("Origin", cloudPanOrigin)
-	confirmRequest.Header.Set("Referer", cloudPanOrigin+"/")
-	confirmResponse, err := p.client.Do(confirmRequest)
-	if err != nil {
-		return CloudPanFile{}, errors.New("上传已发送，但确认落库失败，请刷新后查看")
-	}
-	confirmData, _ := io.ReadAll(io.LimitReader(confirmResponse.Body, 1<<20))
-	confirmResponse.Body.Close()
-	if confirmResponse.StatusCode >= 400 {
-		return CloudPanFile{}, cloudPanUploadError(confirmResponse.StatusCode, confirmData)
+	// 3. confirm 让文件出现在目录里。The upload itself can outlive the
+	// access_token, so a 401 here re-exchanges and retries the confirm.
+	var confirmData []byte
+	for attempt := 0; ; attempt++ {
+		confirmValues := url.Values{}
+		confirmValues.Set("access_token", token.Token)
+		confirmValues.Set("user_id", userIDText)
+		confirmValues.Set("conflict_resolution_strategy", "rename")
+		confirmEndpoint := fmt.Sprintf("%s/api/v1/file/%s/%s/%s?confirm&%s", cloudPanOrigin,
+			url.PathEscape(token.LibraryID), url.PathEscape(token.SpaceID),
+			url.PathEscape(slot.ConfirmKey), confirmValues.Encode())
+		confirmRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, confirmEndpoint, strings.NewReader("{}"))
+		if err != nil {
+			return CloudPanFile{}, err
+		}
+		confirmRequest.Header.Set("User-Agent", portalUserAgent)
+		confirmRequest.Header.Set("Accept", "application/json, text/plain, */*")
+		confirmRequest.Header.Set("Content-Type", "application/json")
+		confirmRequest.Header.Set("Origin", cloudPanOrigin)
+		confirmRequest.Header.Set("Referer", cloudPanOrigin+"/")
+		confirmResponse, err := p.client.Do(confirmRequest)
+		if err != nil {
+			return CloudPanFile{}, errors.New("上传已发送，但确认落库失败，请刷新后查看")
+		}
+		confirmData, _ = io.ReadAll(io.LimitReader(confirmResponse.Body, 1<<20))
+		confirmResponse.Body.Close()
+		if confirmResponse.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			fresh, refreshErr := p.refreshAccessToken(ctx, token.Token)
+			if refreshErr != nil {
+				return CloudPanFile{}, ErrCloudPanAuth
+			}
+			token = fresh
+			continue
+		}
+		if confirmResponse.StatusCode >= 400 {
+			return CloudPanFile{}, cloudPanUploadError(confirmResponse.StatusCode, confirmData)
+		}
+		break
 	}
 
 	finalName := name
@@ -788,6 +963,9 @@ func (r *cloudPanProgressReader) Read(buffer []byte) (int, error) {
 }
 
 func (p *CloudPan) Logout() (CloudPanState, error) {
+	// Serialize with silent re-login so it cannot resurrect the session.
+	p.loginMu.Lock()
+	defer p.loginMu.Unlock()
 	p.mu.Lock()
 	session := p.session
 	p.session = cloudPanSession{}
@@ -797,7 +975,7 @@ func (p *CloudPan) Logout() (CloudPanState, error) {
 		values := url.Values{}
 		values.Set("user_token", session.UserToken)
 		values.Set("device_id", p.deviceID())
-		_ = p.do(context.Background(), http.MethodPost, cloudPanOrigin+"/user/v1/sign-out?"+values.Encode(), "{}",
+		_, _ = p.doOnce(context.Background(), p.client, http.MethodPost, cloudPanOrigin+"/user/v1/sign-out?"+values.Encode(), "{}",
 			map[string]string{"Content-Type": "application/json"}, nil)
 	}
 	_ = p.secrets.Delete("cloudpan-session")
@@ -952,11 +1130,4 @@ func parseByteSize(value string) int64 {
 		parsed = parsed*10 + int64(character-'0')
 	}
 	return parsed
-}
-
-func maxInt64(value, minimum int64) int64 {
-	if value < minimum {
-		return minimum
-	}
-	return value
 }
