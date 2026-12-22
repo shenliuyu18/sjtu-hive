@@ -3,9 +3,11 @@ name: macOS
 on:
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', 'docs/**']
     tags: ['v*']
   pull_request:
     branches: [main]
+    paths-ignore: ['**.md', 'LICENSE', 'docs/**']
   workflow_dispatch:
     inputs:
       upload_release:
